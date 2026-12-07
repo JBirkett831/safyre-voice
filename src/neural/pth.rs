@@ -13,6 +13,8 @@ const MAX_PICKLE: usize = 64 << 20;
 const MAX_DIMS: usize = 8;
 /// Container nesting limit (real state dicts are ~4 deep); keeps drop/recursion shallow.
 const MAX_DEPTH: u32 = 64;
+/// Cap on the pickle value stack, MARK stack and memo.
+const MAX_ITEMS: usize = 1_000_000;
 
 pub fn read_pth(path: &Path) -> Result<Vec<Tensor>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -271,6 +273,9 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
     }
 
     loop {
+        if st.len() > MAX_ITEMS || marks.len() > MAX_ITEMS || memo.len() > MAX_ITEMS {
+            return Err("pickle too large".into());
+        }
         let at = r.p;
         let op = r.u8()?;
         match op {
@@ -445,13 +450,9 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
         }
     }
     // Hostile pickles can reference one big storage many times; never emit more
-    // floats than the archive itself could hold.
-    let data_dir = format!("{prefix}data/");
-    let mut budget = zip
-        .iter()
-        .filter(|(n, _)| n.starts_with(&data_dir))
-        .map(|(_, e)| e.len / 4)
-        .sum::<usize>();
+    // floats than the archive file itself could hold.
+    // (Entries may overlap in a hostile zip, so bound by the file size, not entry sizes.)
+    let mut budget = b.len() / 4;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(model.len().min(4096));
     for (k, v) in model {
@@ -641,14 +642,57 @@ mod tests {
         p.extend(b"ctorch\nFloatStorage\n");
         p.extend(s("0"));
         p.extend(s("cpu"));
-        p.extend(b"K\x03tQK\x00K\x03\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtRq\x07");
+        p.extend(b"K\x03tQK\x00Kd\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtRq\x07");
         for i in 0..50u8 {
             p.extend(s(&format!("n{i}")));
             p.extend(b"h\x07");
         }
         p.extend(b"us.");
-        let z = zip(&[("x/data.pkl", 0, &p), ("x/data/0", 0, &[0u8; 12])]);
+        let z = zip(&[("x/data.pkl", 0, &p), ("x/data/0", 0, &[0u8; 400])]);
         assert!(read_pth_bytes(&z).unwrap_err().contains("exceed"));
+    }
+
+    #[test]
+    fn aliased_zip_entries_cannot_inflate_budget() {
+        // 100-float storage; two central entries (data/0, data/1) share one local header.
+        let st = [0u8; 400];
+        // pkl: one tensor of 100 floats from storage "0", aliased under 40 names
+        let mut p = vec![0x80, 2, b'}'];
+        p.extend(s("model"));
+        p.extend(b"ccollections\nOrderedDict\n)R(");
+        p.extend(s("a"));
+        p.extend(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        p.extend(s("storage"));
+        p.extend(b"ctorch\nFloatStorage\n");
+        p.extend(s("0"));
+        p.extend(s("cpu"));
+        p.extend(b"K\x64tQK\x00Kd\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtRq\x07");
+        for i in 0..40u8 {
+            p.extend(s(&format!("n{i}")));
+            p.extend(b"h\x07");
+        }
+        p.extend(b"us.");
+        let mut z2 = zip(&[("x/data.pkl", 0, &p), ("x/data/0", 0, &st), ("x/data/1", 0, &st)]);
+        let cds: Vec<usize> = (0..z2.len() - 4).filter(|&i| z2[i..i + 4] == *b"PK\x01\x02").collect();
+        let off: [u8; 4] = z2[cds[1] + 42..cds[1] + 46].try_into().unwrap();
+        z2[cds[2] + 42..cds[2] + 46].copy_from_slice(&off);
+        assert!(read_pth_bytes(&z2).unwrap_err().contains("exceed"));
+    }
+
+    #[test]
+    fn oversized_stacks_error() {
+        let mut p = b"\x80\x02".to_vec();
+        p.extend(std::iter::repeat_n(b')', 1_100_000));
+        assert!(with_pkl(&p).unwrap_err().contains("too large"));
+        let mut p = b"\x80\x02".to_vec();
+        p.extend(std::iter::repeat_n(b'(', 1_100_000));
+        assert!(with_pkl(&p).unwrap_err().contains("too large"));
+        let mut p = b"\x80\x02)".to_vec();
+        for i in 0..1_100_000u32 {
+            p.push(b'r');
+            p.extend(i.to_le_bytes());
+        }
+        assert!(with_pkl(&p).unwrap_err().contains("too large"));
     }
 
     #[test]
