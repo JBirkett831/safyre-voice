@@ -1,0 +1,15 @@
+[package]
+name = "safyre-voice"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Live male-to-feminine voice changer for PipeWire"
+
+[dependencies]
+
+[profile.release]
+debug = false
+lto = "thin"
+
+[profile.test]
+opt-level = 2
