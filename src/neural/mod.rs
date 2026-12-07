@@ -2,9 +2,11 @@
 
 pub mod fetch;
 pub mod llvc;
+pub mod path;
 pub mod pth;
 pub mod resample;
 pub mod weights;
+pub mod worker;
 
 use std::path::PathBuf;
 
@@ -27,4 +29,35 @@ pub fn models_dir() -> PathBuf {
 
 pub fn model_path(name: &str) -> PathBuf {
     models_dir().join(format!("{name}.llvc"))
+}
+
+/// Allocation counter for tests: counts allocations made on the calling
+/// thread only (tests run in parallel).
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    thread_local! {
+        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct Counting;
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.realloc(p, l, n) }
+        }
+    }
+    #[global_allocator]
+    static A: Counting = Counting;
+
+    /// Allocations made so far on this thread.
+    pub fn count() -> usize {
+        ALLOCS.with(|c| c.get())
+    }
 }

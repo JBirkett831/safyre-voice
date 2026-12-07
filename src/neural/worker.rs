@@ -1,0 +1,304 @@
+//! The neural worker thread: runs LLVC off the audio thread.
+//!
+//! The audio side ([`crate::neural::path::NeuralPath`]) pushes whole 16 kHz
+//! input chunks into an SPSC ring and `unpark`s the worker; the worker
+//! converts them and pushes output chunks back through a second ring. Every
+//! chunk carries a key (`gen << 32 | seq`) so the audio side can tell stale or
+//! late chunks apart without any shared lock. Model loads/swaps arrive over an
+//! mpsc channel from the control thread and are applied between chunks.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use super::llvc::{CHUNK, Llvc};
+use super::model_path;
+
+/// Chunks of slack in each ring (≥ 4 required; ~208 ms here).
+pub(crate) const RING_CHUNKS: usize = 16;
+const PARK: Duration = Duration::from_millis(2);
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeuralState {
+    Missing,
+    Loading,
+    Ready,
+    Error,
+}
+
+impl NeuralState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => NeuralState::Loading,
+            2 => NeuralState::Ready,
+            3 => NeuralState::Error,
+            _ => NeuralState::Missing,
+        }
+    }
+}
+
+pub struct WorkerShared {
+    pub state: AtomicU8,
+    /// Starvation events (output had to fade to silence).
+    pub late: AtomicU64,
+    /// Worst `Llvc::process` time seen, in µs.
+    pub chunk_us_max: AtomicU32,
+    /// Worker got SCHED_FIFO.
+    pub rt: AtomicBool,
+    /// Last load error. Only touched by the worker and control threads.
+    pub error: Mutex<String>,
+    /// Key of the chunk the audio side needs next; older chunks are stale.
+    pub(crate) need: AtomicU64,
+    /// Test hook: the worker does not process while set.
+    #[cfg(test)]
+    pub stall: AtomicBool,
+    /// Test hook: key + 1 of the last chunk the worker handled.
+    #[cfg(test)]
+    pub handled: AtomicU64,
+}
+
+impl WorkerShared {
+    pub(crate) fn new(state: NeuralState) -> Self {
+        WorkerShared {
+            state: AtomicU8::new(state as u8),
+            late: AtomicU64::new(0),
+            chunk_us_max: AtomicU32::new(0),
+            rt: AtomicBool::new(false),
+            error: Mutex::new(String::new()),
+            need: AtomicU64::new(0),
+            #[cfg(test)]
+            stall: AtomicBool::new(false),
+            #[cfg(test)]
+            handled: AtomicU64::new(0),
+        }
+    }
+
+    pub fn state(&self) -> NeuralState {
+        NeuralState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn set(&self, s: NeuralState, err: &str) {
+        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = err.to_string();
+        self.state.store(s as u8, Ordering::Release);
+    }
+}
+
+/// One 16 kHz chunk travelling through a ring.
+pub(crate) struct Chunk {
+    pub key: u64,
+    pub data: [f32; CHUNK],
+}
+
+/// What converts a chunk: the real model, or (tests) a pass-through.
+pub(crate) enum Model {
+    Llvc(Box<Llvc>),
+    #[cfg(test)]
+    Identity,
+}
+
+impl Model {
+    pub fn reset(&mut self) {
+        match self {
+            Model::Llvc(m) => m.reset(),
+            #[cfg(test)]
+            Model::Identity => {}
+        }
+    }
+
+    pub fn process(&mut self, x: &[f32; CHUNK], y: &mut [f32; CHUNK]) {
+        match self {
+            Model::Llvc(m) => m.process(x, y),
+            #[cfg(test)]
+            Model::Identity => y.copy_from_slice(x),
+        }
+    }
+}
+
+enum Cmd {
+    Load(PathBuf),
+    #[cfg(test)]
+    Identity,
+}
+
+/// Control-thread handle. Dropping it stops and joins the thread.
+pub struct Worker {
+    cmd: Option<Sender<Cmd>>,
+    handle: Option<JoinHandle<()>>,
+    shared: Arc<WorkerShared>,
+}
+
+/// The audio thread's ends of the worker rings (see `NeuralPath::worker`).
+pub struct WorkerEnds {
+    pub(crate) tx: rtrb::Producer<Chunk>,
+    pub(crate) rx: rtrb::Consumer<Chunk>,
+    pub(crate) thread: Thread,
+    pub(crate) shared: Arc<WorkerShared>,
+}
+
+impl Worker {
+    pub fn spawn() -> (Worker, WorkerEnds) {
+        let shared = Arc::new(WorkerShared::new(NeuralState::Missing));
+        let (in_tx, in_rx) = rtrb::RingBuffer::new(RING_CHUNKS);
+        let (out_tx, out_rx) = rtrb::RingBuffer::new(RING_CHUNKS);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let sh = shared.clone();
+        let handle = thread::Builder::new()
+            .name("neural-worker".into())
+            .spawn(move || run(sh, cmd_rx, in_rx, out_tx))
+            .expect("spawn neural worker");
+        let ends = WorkerEnds {
+            tx: in_tx,
+            rx: out_rx,
+            thread: handle.thread().clone(),
+            shared: shared.clone(),
+        };
+        let w = Worker {
+            cmd: Some(cmd_tx),
+            handle: Some(handle),
+            shared,
+        };
+        (w, ends)
+    }
+
+    /// Loads `model_path(name)` on the worker thread (asynchronous; watch
+    /// `shared().state`).
+    pub fn load(&self, name: &str) {
+        self.shared.set(NeuralState::Loading, "");
+        self.send(Cmd::Load(model_path(name)));
+    }
+
+    /// Test: a pass-through model (no weights needed).
+    #[cfg(test)]
+    pub(crate) fn load_identity(&self) {
+        self.shared.set(NeuralState::Loading, "");
+        self.send(Cmd::Identity);
+    }
+
+    pub fn shared(&self) -> Arc<WorkerShared> {
+        self.shared.clone()
+    }
+
+    fn send(&self, c: Cmd) {
+        if let (Some(tx), Some(h)) = (&self.cmd, &self.handle) {
+            let _ = tx.send(c);
+            h.thread().unpark();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cmd = None; // disconnects the channel: the worker exits
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+#[repr(C)]
+struct SchedParam {
+    sched_priority: std::ffi::c_int,
+}
+
+unsafe extern "C" {
+    fn pthread_self() -> std::ffi::c_ulong;
+    fn pthread_setschedparam(
+        thread: std::ffi::c_ulong,
+        policy: std::ffi::c_int,
+        param: *const SchedParam,
+    ) -> std::ffi::c_int;
+}
+
+const SCHED_FIFO: std::ffi::c_int = 1;
+
+fn try_rt(shared: &WorkerShared) {
+    let p = SchedParam { sched_priority: 10 };
+    // SAFETY: plain libc calls on the current thread with a valid param.
+    let r = unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &p) };
+    shared.rt.store(r == 0, Ordering::Relaxed);
+    if r != 0 {
+        eprintln!("neural worker: no real-time priority (error {r}), running at normal priority");
+    }
+}
+
+fn apply(c: Cmd, model: &mut Option<Model>, shared: &WorkerShared) {
+    match c {
+        Cmd::Load(path) => {
+            *model = None;
+            if !path.exists() {
+                shared.set(
+                    NeuralState::Missing,
+                    &format!("model not found: {}", path.display()),
+                );
+                return;
+            }
+            match Llvc::load(&path) {
+                Ok(mut m) => {
+                    m.reset();
+                    *model = Some(Model::Llvc(Box::new(m)));
+                    shared.set(NeuralState::Ready, "");
+                }
+                Err(e) => shared.set(NeuralState::Error, &e),
+            }
+        }
+        #[cfg(test)]
+        Cmd::Identity => {
+            *model = Some(Model::Identity);
+            shared.set(NeuralState::Ready, "");
+        }
+    }
+}
+
+fn run(
+    shared: Arc<WorkerShared>,
+    cmds: Receiver<Cmd>,
+    mut rx: rtrb::Consumer<Chunk>,
+    mut tx: rtrb::Producer<Chunk>,
+) {
+    try_rt(&shared);
+    let mut model: Option<Model> = None;
+    let mut cur_gen = 0u32;
+    loop {
+        // Commands are applied between chunks.
+        loop {
+            match cmds.try_recv() {
+                Ok(c) => apply(c, &mut model, &shared),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        #[cfg(test)]
+        if shared.stall.load(Ordering::Acquire) {
+            thread::park_timeout(PARK);
+            continue;
+        }
+        let Ok(c) = rx.pop() else {
+            thread::park_timeout(PARK);
+            continue;
+        };
+        // Stale (the audio side has moved past it) or no model: drop.
+        if let (Some(m), true) = (&mut model, c.key >= shared.need.load(Ordering::Acquire)) {
+            let g = (c.key >> 32) as u32;
+            if g != cur_gen {
+                m.reset();
+                cur_gen = g;
+            }
+            let mut out = Chunk {
+                key: c.key,
+                data: [0.0; CHUNK],
+            };
+            let t = Instant::now();
+            m.process(&c.data, &mut out.data);
+            let us = t.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            shared.chunk_us_max.fetch_max(us, Ordering::Relaxed);
+            let _ = tx.push(out); // full: the audio side is not reading
+        }
+        #[cfg(test)]
+        shared.handled.store(c.key + 1, Ordering::Release);
+    }
+}

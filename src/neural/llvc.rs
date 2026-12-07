@@ -629,28 +629,6 @@ mod tests {
         assert!(d > 1e-3, "outputs identical (max diff {d})");
     }
 
-    thread_local! {
-        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// Counts allocations made on the calling thread only (tests run in parallel).
-    struct Counting;
-    unsafe impl std::alloc::GlobalAlloc for Counting {
-        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.alloc(l) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-            unsafe { std::alloc::System.dealloc(p, l) }
-        }
-        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.realloc(p, l, n) }
-        }
-    }
-    #[global_allocator]
-    static A: Counting = Counting;
-
     #[test]
     fn process_does_not_allocate() {
         let p = model_path("llvc");
@@ -663,11 +641,11 @@ mod tests {
         let mut outb = [0.0f32; CHUNK];
         inb.copy_from_slice(&x[..CHUNK]);
         m.process(&inb, &mut outb);
-        let before = ALLOCS.with(|c| c.get());
+        let before = crate::neural::test_alloc::count();
         for _ in 0..10 {
             m.process(&inb, &mut outb);
         }
-        assert_eq!(ALLOCS.with(|c| c.get()) - before, 0);
+        assert_eq!(crate::neural::test_alloc::count() - before, 0);
     }
 
     /// Run once: `cargo test make_golden -- --ignored`.
