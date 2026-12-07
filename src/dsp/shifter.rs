@@ -34,6 +34,8 @@ const WARP_HI: f32 = 3000.0;
 /// 0.8 brings the converted jitter to the real female level (CMU ARCTIC:
 /// 1.95 → 1.37 % vs 1.42 %) and follows intonation within a few cycles.
 const PERIOD_SMOOTH: f32 = 0.8;
+/// Weight of the newest grain in the smoothed grain level (shimmer).
+const LEVEL_SMOOTH: f32 = 0.5;
 /// Largest envelope correction per bin (natural log of amplitude, ±12 dB).
 const WARP_MAX_LN: f32 = 1.4;
 
@@ -227,6 +229,8 @@ pub struct Shifter {
     kernel: Vec<f32>,
     /// Smoothed output period (voiced hop), 0 when not voiced.
     out_period: f32,
+    /// Smoothed RMS of the voiced analysis grains, 0 when not voiced.
+    level: f32,
 }
 
 #[inline]
@@ -264,6 +268,7 @@ impl Shifter {
             latency_samples: 0.0,
             kernel: sinc_table(),
             out_period: 0.0,
+            level: 0.0,
         }
     }
 
@@ -281,6 +286,7 @@ impl Shifter {
         self.voiced = false;
         self.latency_samples = 0.0;
         self.out_period = 0.0;
+        self.level = 0.0;
     }
 
     /// Process a block. `output` gets as many samples as `input` has.
@@ -548,6 +554,24 @@ impl Shifter {
         let j0 = ((t_s - g.h_o as f64).ceil() as i64).max(self.n_out);
         let j1 = (t_s + g.h_o as f64).floor() as i64;
         let inv = std::f64::consts::PI / g.h_o as f64;
+        // Shimmer: each voiced grain is scaled toward a smoothed level
+        // (one-pole over grains), so cycle-to-cycle amplitude wobble is
+        // not passed on; jumps beyond ±3.5 dB are real level changes
+        // (onsets, stress) and reset the smoothed level instead.
+        let mut gain = g.gain;
+        if g.voiced {
+            let a = self.grain_rms(g.centre, g.h_a);
+            let e = a + g.mix * (self.grain_rms(g.centre2, g.h_a) - a);
+            let jump = e > 1.5 * self.level || e < 0.67 * self.level;
+            if self.level > 0.0 && !jump {
+                self.level += LEVEL_SMOOTH * (e - self.level);
+            } else {
+                self.level = e;
+            }
+            if e > 1e-9 {
+                gain *= (self.level / e).clamp(0.5, 2.0);
+            }
+        }
         let warped =
             g.voiced && (self.low_boost - 1.0).abs() > 1e-3 && g.h_a < (WN / 2 - TAPS) as f32;
         if warped {
@@ -570,7 +594,7 @@ impl Shifter {
                 } else {
                     0.5 + 0.5 * ((u - 0.8) * 5.0 * std::f64::consts::PI).cos()
                 };
-                self.out[idx(j)] += g.gain * t as f32 * s;
+                self.out[idx(j)] += gain * t as f32 * s;
             }
         } else {
             let dc = if g.voiced {
@@ -588,7 +612,7 @@ impl Shifter {
                     let s2 = self.interp(g.centre2 + d * ratio);
                     s += g.mix * (s2 - s);
                 }
-                self.out[idx(j)] += g.gain * w as f32 * (s - dc);
+                self.out[idx(j)] += gain * w as f32 * (s - dc);
             }
         }
         let lat = (t_s - g.centre) as f32;
@@ -601,6 +625,7 @@ impl Shifter {
         } else {
             self.last_unvoiced_centre = Some(g.centre);
             self.out_period = 0.0;
+            self.level = 0.0;
         }
     }
 
@@ -620,6 +645,21 @@ impl Shifter {
             swx += w * self.inp[idx(c + i)];
         }
         swx / sw.max(1e-9)
+    }
+
+    /// Hann-weighted RMS of the analysis grain.
+    fn grain_rms(&self, centre: f64, h_a: f32) -> f32 {
+        let c = centre.round() as i64;
+        let hn = h_a.floor() as i64;
+        let inv = std::f32::consts::PI / h_a;
+        let (mut sw, mut sxx) = (0.0f32, 0.0f32);
+        for i in -hn..=hn {
+            let w = 0.5 + 0.5 * (i as f32 * inv).cos();
+            let v = self.inp[idx(c + i)];
+            sw += w;
+            sxx += w * v * v;
+        }
+        (sxx / sw.max(1e-9)).sqrt()
     }
 
     /// Band-limited interpolation of the input at fractional position `x`.
@@ -841,6 +881,30 @@ mod tests {
         let (ji, _) = crate::eval::jitter_shimmer_pct(&x[9600..]);
         let (jo, _) = crate::eval::jitter_shimmer_pct(&y[9600..]);
         assert!(jo < 0.4 * ji, "jitter in {ji} % out {jo} %");
+    }
+
+    #[test]
+    fn cycle_to_cycle_shimmer_is_reduced() {
+        // 110 Hz pulses with ±15 % random amplitudes through two resonators
+        let mut nz = crate::dsp::noise::Noise::new(5);
+        let mut res = [
+            crate::dsp::filters::Biquad::resonator(SR, 700.0, 90.0),
+            crate::dsp::filters::Biquad::resonator(SR, 1200.0, 110.0),
+        ];
+        let mut x = vec![0.0f32; (1.5 * SR) as usize];
+        let t = SR / 110.0;
+        for k in 0..(x.len() as f32 / t) as usize {
+            x[(k as f32 * t) as usize] = 1.0 + 0.15 * nz.sample();
+        }
+        for v in x.iter_mut() {
+            *v = res.iter_mut().fold(*v, |a, f| f.process(a));
+        }
+        let peak = analysis::peak(&x);
+        x.iter_mut().for_each(|v| *v *= 0.5 / peak);
+        let y = run(&mut shifter(7.0, 1.15), &x, 128);
+        let (_, si) = crate::eval::jitter_shimmer_pct(&x[9600..]);
+        let (_, so) = crate::eval::jitter_shimmer_pct(&y[9600..]);
+        assert!(so < 0.7 * si, "shimmer in {si} % out {so} %");
     }
 
     #[test]
