@@ -17,6 +17,10 @@ const RING: usize = 1 << 15;
 const MASK: usize = RING - 1;
 /// Output half-width of unvoiced grains (5.3 ms at 48 kHz).
 const UNVOICED_HALF: f32 = 256.0;
+/// Cycle-to-cycle correlation needed to keep marking without YIN voicing.
+const COAST_NCC: f32 = 0.8;
+/// At most this many cycles are marked without YIN voicing.
+const COAST_MAX: u32 = 20;
 /// Largest block handled in one go (larger blocks are split).
 pub const MAX_BLOCK: usize = 512;
 
@@ -55,6 +59,9 @@ pub struct Shifter {
     marks: VecDeque<Mark>,
     last_mark: Option<i64>,
     last_unvoiced_centre: Option<f64>,
+    last_period: f32,
+    last_ncc: f32,
+    coast: u32,
     /// Formant ratio (1.0 = unchanged, 1.15 = formants 15 % higher).
     pub alpha: f32,
     /// Analysis grain half-width in periods (1.0 = classic 2-period grain).
@@ -89,6 +96,9 @@ impl Shifter {
             marks: VecDeque::with_capacity(256),
             last_mark: None,
             last_unvoiced_centre: None,
+            last_period: 0.0,
+            last_ncc: 0.0,
+            coast: 0,
             alpha: 1.0,
             grain_periods: 1.0,
             intonation: Intonation::new(),
@@ -144,11 +154,26 @@ impl Shifter {
     }
 
     fn update_marks(&mut self) {
-        let Some(t) = self.tracker.period else {
-            self.last_mark = None;
-            self.voiced = false;
-            return;
+        // When YIN drops voicing (level steps, brief irregular cycles) keep
+        // following the waveform for a while as long as consecutive cycles
+        // still correlate well; otherwise stop.
+        let (t, coasting) = match self.tracker.period {
+            Some(t) => (t, false),
+            None if self.last_mark.is_some()
+                && self.last_ncc > COAST_NCC
+                && self.coast < COAST_MAX =>
+            {
+                (self.last_period, true)
+            }
+            None => {
+                self.last_mark = None;
+                self.voiced = false;
+                return;
+            }
         };
+        if !coasting {
+            self.coast = 0;
+        }
         self.voiced = true;
         let ti = t.round() as i64;
         let fresh = self.last_mark.is_some_and(|m| m >= self.n_in - 4 * ti);
@@ -167,6 +192,8 @@ impl Shifter {
                 }
             }
             self.push_mark(best, t);
+            self.last_period = t;
+            self.last_ncc = 0.0;
         }
         while let Some(lm) = self.last_mark {
             let search = ((0.15 * t) as i64).max(2);
@@ -184,7 +211,17 @@ impl Shifter {
                     best_d = d;
                 }
             }
+            if coasting {
+                if best_c < COAST_NCC || self.coast >= COAST_MAX {
+                    self.last_mark = None;
+                    self.voiced = false;
+                    break;
+                }
+                self.coast += 1;
+            }
             let pos = cand + best_d;
+            self.last_ncc = best_c;
+            self.last_period = (pos - lm) as f32;
             self.push_mark(pos, (pos - lm) as f32);
         }
         while self

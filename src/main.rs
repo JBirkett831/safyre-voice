@@ -8,7 +8,9 @@ Safyre Voice — live male-to-feminine voice changer
 
 usage:
   safyre-voice                          open the window
-  safyre-voice --headless [--preset P]  run the engine without a window
+  safyre-voice --headless [--preset P] [--input NODE] [--monitor] [--seconds S] [--quiet]
+                                        run the engine without a window
+  safyre-voice --list-devices           PipeWire inputs/outputs (node names)
   safyre-voice --process IN.wav OUT.wav [--preset P] [--block N] [--set key=value]...
   safyre-voice --analyze FILE.wav...    F0, formants, levels, clicks
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
@@ -116,7 +118,70 @@ fn run(args: &[String]) -> Result<(), String> {
             bench();
             Ok(())
         }
+        "--measure-latency" => safyre_voice::pw::measure::run(&params_for(args)?),
+        "--list-devices" => {
+            let d = safyre_voice::devices::list();
+            println!("inputs:");
+            for s in d.sources {
+                println!("  {:40} {}", s.name, s.description);
+            }
+            println!("outputs:");
+            for s in d.sinks {
+                println!("  {:40} {}", s.name, s.description);
+            }
+            Ok(())
+        }
+        "--headless" => headless(args),
         _ => Err(format!("{USAGE}\n(unknown or not yet available: {first})")),
+    }
+}
+
+fn headless(args: &[String]) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut p = params_for(args)?;
+    if let Some(i) = opt(args, "--input") {
+        p.input_device = Some(i);
+    }
+    if args.iter().any(|a| a == "--monitor") {
+        p.monitor = true;
+    }
+    let seconds: Option<f64> = opt(args, "--seconds").and_then(|s| s.parse().ok());
+    let engine = safyre_voice::pw::Engine::start(&p)?;
+    println!(
+        "Safyre Voice running ({} preset) — select \"{}\" as the microphone in your apps. Ctrl-C quits.",
+        p.preset,
+        safyre_voice::pw::SOURCE_DESCRIPTION
+    );
+    let t0 = std::time::Instant::now();
+    let quiet = args.iter().any(|a| a == "--quiet");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let s = &engine.shared;
+        if !quiet {
+            let fi = s.f0_in.get();
+            let fo = s.f0_out.get();
+            let pitch = if fi > 0.0 {
+                format!("{fi:5.0} Hz -> {fo:5.0} Hz")
+            } else {
+                "     --  ->    --   ".into()
+            };
+            println!(
+                "{pitch} | in {:6.1} dB out {:6.1} dB | latency ~{:.1} ms (q {}) | xruns {} drops {}",
+                safyre_voice::dsp::filters::lin_to_db(s.in_peak.get()),
+                safyre_voice::dsp::filters::lin_to_db(s.out_peak.get()),
+                s.latency_ms(),
+                s.quantum.load(Relaxed),
+                s.underruns.load(Relaxed),
+                s.dropped.load(Relaxed)
+            );
+        }
+        let err = s.last_error.lock().unwrap().clone();
+        if !err.is_empty() {
+            return Err(err);
+        }
+        if seconds.is_some_and(|l| t0.elapsed().as_secs_f64() >= l) {
+            return Ok(());
+        }
     }
 }
 

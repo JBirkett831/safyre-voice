@@ -367,3 +367,37 @@ mod tests {
         assert!(b < a * 0.7, "{a} {b}");
     }
 }
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    use crate::analysis;
+    use crate::params::preset;
+    use crate::synth;
+
+    const SR: f32 = 48000.0;
+
+    /// A level step inside an established vowel must come out after the
+    /// voiced-path latency (~h_o + h_a + part of a period), not after the
+    /// pitch tracker re-acquires voicing.
+    #[test]
+    fn voiced_level_step_latency() {
+        let mut p = preset("Natural").unwrap();
+        p.gate_db = -80.0;
+        let v = synth::vowel(SR, 110.0, &synth::MALE_A, 0.35, 0.0);
+        let mut x = vec![];
+        for _ in 0..6 {
+            for i in 0..24000 {
+                let s = v.get(i).copied().unwrap_or(0.0);
+                x.push(if i < 7200 { s * 0.04 } else { s });
+            }
+        }
+        let y = process_offline(SR, &p, &x, 128);
+        for k in 1..6 {
+            let a = &x[k * 24000..(k + 1) * 24000];
+            let b = &y[k * 24000..(k + 1) * 24000];
+            let d = analysis::onset_delay(a, b, 0.08).unwrap() as f32 / SR * 1000.0;
+            assert!((10.0..23.0).contains(&d), "cycle {k}: {d} ms");
+        }
+    }
+}

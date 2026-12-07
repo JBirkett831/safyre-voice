@@ -1,0 +1,594 @@
+//! PipeWire engine: mic capture → DSP → virtual microphone (+ monitor).
+//!
+//! All nodes are streams owned by this process, so PipeWire removes them
+//! when the process exits or crashes.
+
+pub mod ffi;
+pub mod measure;
+
+use crate::SR;
+use crate::dsp::chain::Voice;
+use crate::dsp::filters::db_to_lin;
+use crate::params::Params;
+use ffi::*;
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+pub const SOURCE_NAME: &str = "safyre_voice";
+pub const SOURCE_DESCRIPTION: &str = "Safyre Voice";
+const RING: usize = 1 << 14;
+
+/// f32 stored in an atomic.
+#[derive(Default)]
+pub struct Meter(AtomicU32);
+
+impl Meter {
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Relaxed)
+    }
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Relaxed))
+    }
+}
+
+/// State shared between the audio thread and the UI.
+#[derive(Default)]
+pub struct Shared {
+    params: Mutex<Params>,
+    version: AtomicU64,
+    pub in_peak: Meter,
+    pub out_peak: Meter,
+    pub f0_in: Meter,
+    pub f0_out: Meter,
+    /// Shifter algorithmic latency in samples.
+    pub dsp_latency: Meter,
+    /// Capture delay reported by PipeWire (device + filters), samples.
+    pub capture_delay: AtomicI32,
+    /// Frames per cycle seen by the capture stream.
+    pub quantum: AtomicU32,
+    /// Samples left in the virtual-mic ring after the last read.
+    pub ring_fill: AtomicU32,
+    pub underruns: AtomicU64,
+    pub dropped: AtomicU64,
+    pub capture_cycles: AtomicU64,
+    pub source_cycles: AtomicU64,
+    pub capture_state: AtomicI32,
+    pub source_state: AtomicI32,
+    pub monitor_state: AtomicI32,
+    pub last_error: Mutex<String>,
+}
+
+impl Shared {
+    pub fn set_params(&self, p: &Params) {
+        *self.params.lock().unwrap() = p.clone();
+        self.version.fetch_add(1, Relaxed);
+    }
+
+    pub fn params(&self) -> Params {
+        self.params.lock().unwrap().clone()
+    }
+
+    /// Ring + DSP + one quantum of capture buffering, in milliseconds.
+    pub fn latency_ms(&self) -> f32 {
+        let q = self.quantum.load(Relaxed) as f32;
+        let ring = self.ring_fill.load(Relaxed) as f32;
+        (self.dsp_latency.get() + q + ring) / SR * 1000.0
+    }
+}
+
+struct CapCtx {
+    lib: &'static Lib,
+    stream: *mut pw_stream,
+    voice: Voice,
+    shared: Arc<Shared>,
+    seen: u64,
+    to_source: rtrb::Producer<f32>,
+    to_monitor: rtrb::Producer<f32>,
+    monitor_on: bool,
+    monitor_gain: f32,
+    buf: Vec<f32>,
+}
+
+struct OutCtx {
+    lib: &'static Lib,
+    stream: *mut pw_stream,
+    from: rtrb::Consumer<f32>,
+    shared: Arc<Shared>,
+    is_source: bool,
+}
+
+static CAPTURE_EVENTS: pw_stream_events = pw_stream_events {
+    version: PW_VERSION_STREAM_EVENTS,
+    destroy: None,
+    state_changed: Some(on_capture_state),
+    control_info: None,
+    io_changed: None,
+    param_changed: None,
+    add_buffer: None,
+    remove_buffer: None,
+    process: Some(on_capture),
+    drained: None,
+    command: None,
+    trigger_done: None,
+};
+
+static OUTPUT_EVENTS: pw_stream_events = pw_stream_events {
+    version: PW_VERSION_STREAM_EVENTS,
+    destroy: None,
+    state_changed: Some(on_output_state),
+    control_info: None,
+    io_changed: None,
+    param_changed: None,
+    add_buffer: None,
+    remove_buffer: None,
+    process: Some(on_output),
+    drained: None,
+    command: None,
+    trigger_done: None,
+};
+
+fn note_state(shared: &Shared, slot: &AtomicI32, state: c_int, error: *const c_char) {
+    slot.store(state, Relaxed);
+    if state == PW_STREAM_STATE_ERROR && !error.is_null() {
+        let msg = unsafe { std::ffi::CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        *shared.last_error.lock().unwrap() = msg;
+    }
+}
+
+unsafe extern "C" fn on_capture_state(data: *mut c_void, _old: c_int, st: c_int, e: *const c_char) {
+    let ctx = unsafe { &*(data as *const CapCtx) };
+    note_state(&ctx.shared, &ctx.shared.capture_state, st, e);
+}
+
+unsafe extern "C" fn on_output_state(data: *mut c_void, _old: c_int, st: c_int, e: *const c_char) {
+    let ctx = unsafe { &*(data as *const OutCtx) };
+    let slot = if ctx.is_source {
+        &ctx.shared.source_state
+    } else {
+        &ctx.shared.monitor_state
+    };
+    note_state(&ctx.shared, slot, st, e);
+}
+
+/// First data plane of a dequeued buffer.
+unsafe fn plane(b: *mut pw_buffer) -> Option<&'static mut spa_data> {
+    unsafe {
+        let buf = (*b).buffer;
+        if buf.is_null() || (*buf).n_datas == 0 || (*buf).datas.is_null() {
+            return None;
+        }
+        let d = &mut *(*buf).datas;
+        if d.data.is_null() || d.chunk.is_null() {
+            return None;
+        }
+        Some(d)
+    }
+}
+
+unsafe extern "C" fn on_capture(data: *mut c_void) {
+    let ctx = unsafe { &mut *(data as *mut CapCtx) };
+    let lib = ctx.lib;
+    let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
+    if b.is_null() {
+        return;
+    }
+    if let Some(d) = unsafe { plane(b) } {
+        let chunk = unsafe { &*d.chunk };
+        let max = d.maxsize as usize;
+        let off = (chunk.offset as usize).min(max);
+        let size = (chunk.size as usize).min(max - off);
+        let n = (size / 4).min(ctx.buf.len());
+        let input =
+            unsafe { std::slice::from_raw_parts((d.data as *const u8).add(off) as *const f32, n) };
+        ctx.run(input);
+    }
+    let mut t = pw_time::default();
+    if unsafe { (lib.pw_stream_get_time_n)(ctx.stream, &mut t, std::mem::size_of::<pw_time>()) }
+        == 0
+    {
+        ctx.shared.capture_delay.store(t.delay as i32, Relaxed);
+    }
+    unsafe { (lib.pw_stream_queue_buffer)(ctx.stream, b) };
+}
+
+impl CapCtx {
+    fn run(&mut self, input: &[f32]) {
+        let n = input.len();
+        let sh = &*self.shared;
+        let v = sh.version.load(Relaxed);
+        if v != self.seen
+            && let Ok(p) = sh.params.try_lock()
+        {
+            self.voice.set_params(&p);
+            self.monitor_on = p.monitor;
+            self.monitor_gain = db_to_lin(p.monitor_db);
+            self.seen = v;
+        }
+        let out = &mut self.buf[..n];
+        self.voice.process(input, out);
+        let mut lost = 0u64;
+        for &s in out.iter() {
+            if self.to_source.push(s).is_err() {
+                lost += 1;
+            }
+        }
+        if self.monitor_on {
+            for &s in out.iter() {
+                let _ = self.to_monitor.push(s * self.monitor_gain);
+            }
+        }
+        if lost > 0 {
+            sh.dropped.fetch_add(lost, Relaxed);
+        }
+        let m = self.voice.meters;
+        sh.in_peak.set(m.in_peak);
+        sh.out_peak.set(m.out_peak);
+        sh.f0_in.set(m.f0_in);
+        sh.f0_out.set(m.f0_out);
+        sh.dsp_latency.set(m.latency);
+        sh.quantum.store(n as u32, Relaxed);
+        sh.capture_cycles.fetch_add(1, Relaxed);
+    }
+}
+
+unsafe extern "C" fn on_output(data: *mut c_void) {
+    let ctx = unsafe { &mut *(data as *mut OutCtx) };
+    let lib = ctx.lib;
+    let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
+    if b.is_null() {
+        return;
+    }
+    if let Some(d) = unsafe { plane(b) } {
+        let max = d.maxsize as usize / 4;
+        let req = unsafe { (*b).requested } as usize;
+        let fallback = ctx.shared.quantum.load(Relaxed).max(64) as usize;
+        let n = if req > 0 { req } else { fallback }.min(max);
+        let out = unsafe { std::slice::from_raw_parts_mut(d.data as *mut f32, n) };
+        let sh = &*ctx.shared;
+        let mut avail = ctx.from.slots();
+        // keep at most ~2.5 quanta queued: drop the oldest beyond that
+        if avail > 2 * n + n / 2 {
+            let skip = avail - n;
+            if let Ok(c) = ctx.from.read_chunk(skip) {
+                c.commit_all();
+            }
+            if ctx.is_source {
+                sh.dropped.fetch_add(skip as u64, Relaxed);
+            }
+            avail = n;
+        }
+        let take = avail.min(n);
+        if let Ok(c) = ctx.from.read_chunk(take) {
+            let (a, bb) = c.as_slices();
+            out[..a.len()].copy_from_slice(a);
+            out[a.len()..a.len() + bb.len()].copy_from_slice(bb);
+            c.commit_all();
+        }
+        out[take..].fill(0.0);
+        if ctx.is_source {
+            if take < n && sh.capture_cycles.load(Relaxed) > 0 {
+                sh.underruns.fetch_add(1, Relaxed);
+            }
+            sh.ring_fill.store((avail - take) as u32, Relaxed);
+            sh.source_cycles.fetch_add(1, Relaxed);
+        }
+        let chunk = unsafe { &mut *d.chunk };
+        chunk.offset = 0;
+        chunk.stride = 4;
+        chunk.size = (n * 4) as u32;
+    }
+    unsafe { (lib.pw_stream_queue_buffer)(ctx.stream, b) };
+}
+
+fn quote(v: &str) -> String {
+    format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Create and connect a mono F32 stream. Call with the loop locked; set
+/// the stream pointer in the callback data before the loop runs callbacks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_stream(
+    lib: &'static Lib,
+    tl: *mut pw_thread_loop,
+    data: *mut c_void,
+    name: &str,
+    props: &str,
+    events: &'static pw_stream_events,
+    dir: u32,
+    flags: u32,
+) -> Result<*mut pw_stream, String> {
+    let cname = CString::new(name).map_err(|e| e.to_string())?;
+    let cprops = CString::new(props).map_err(|e| e.to_string())?;
+    unsafe {
+        let pr = (lib.pw_properties_new_string)(cprops.as_ptr());
+        let lp = (lib.pw_thread_loop_get_loop)(tl);
+        let s = (lib.pw_stream_new_simple)(lp, cname.as_ptr(), pr, events, data);
+        if s.is_null() {
+            return Err(format!("cannot create stream {name}"));
+        }
+        let mut params = [FORMAT_POD.as_ptr() as *const c_void];
+        let r = (lib.pw_stream_connect)(s, dir, PW_ID_ANY, flags, params.as_mut_ptr(), 1);
+        if r < 0 {
+            (lib.pw_stream_destroy)(s);
+            return Err(format!("cannot connect stream {name}: {r}"));
+        }
+        Ok(s)
+    }
+}
+
+pub(crate) fn quote_value(v: &str) -> String {
+    quote(v)
+}
+
+struct Node<T> {
+    stream: *mut pw_stream,
+    ctx: Box<T>,
+}
+
+pub struct Engine {
+    lib: &'static Lib,
+    tl: *mut pw_thread_loop,
+    pub shared: Arc<Shared>,
+    source: Option<Node<OutCtx>>,
+    capture: Option<Node<CapCtx>>,
+    monitor: Option<Node<OutCtx>>,
+    parked_capture: Option<Box<CapCtx>>,
+    parked_monitor: Option<Box<OutCtx>>,
+    common: String,
+    input: Option<String>,
+    monitor_target: Option<String>,
+}
+
+// All PipeWire calls go through the thread-loop lock.
+unsafe impl Send for Engine {}
+
+impl Engine {
+    /// Start the engine: virtual mic, capture and (if enabled) monitor.
+    pub fn start(p: &Params) -> Result<Engine, String> {
+        let lib = ffi::lib()?;
+        let name = CString::new("safyre-voice").unwrap();
+        let tl = unsafe { (lib.pw_thread_loop_new)(name.as_ptr(), std::ptr::null()) };
+        if tl.is_null() {
+            return Err("pw_thread_loop_new failed".into());
+        }
+        if unsafe { (lib.pw_thread_loop_start)(tl) } < 0 {
+            unsafe { (lib.pw_thread_loop_destroy)(tl) };
+            return Err("pw_thread_loop_start failed".into());
+        }
+        let shared = Arc::new(Shared::default());
+        shared.set_params(p);
+        let pid = std::process::id();
+        let common = format!(
+            "node.latency={}/48000 node.group=safyre-voice-{pid} node.link-group=safyre-voice-{pid} \
+             audio.rate=48000 audio.channels=1 audio.position=[MONO]",
+            p.quantum
+        );
+        let (src_tx, src_rx) = rtrb::RingBuffer::new(RING);
+        let (mon_tx, mon_rx) = rtrb::RingBuffer::new(RING);
+        let mut e = Engine {
+            lib,
+            tl,
+            shared: shared.clone(),
+            source: None,
+            capture: None,
+            monitor: None,
+            parked_capture: Some(Box::new(CapCtx {
+                lib,
+                stream: std::ptr::null_mut(),
+                voice: Voice::new(SR, p),
+                shared: shared.clone(),
+                seen: u64::MAX,
+                to_source: src_tx,
+                to_monitor: mon_tx,
+                monitor_on: false,
+                monitor_gain: 0.0,
+                buf: vec![0.0; RING],
+            })),
+            parked_monitor: Some(Box::new(OutCtx {
+                lib,
+                stream: std::ptr::null_mut(),
+                from: mon_rx,
+                shared: shared.clone(),
+                is_source: false,
+            })),
+            common,
+            input: p.input_device.clone(),
+            monitor_target: p.monitor_device.clone(),
+        };
+        let source_ctx = Box::new(OutCtx {
+            lib,
+            stream: std::ptr::null_mut(),
+            from: src_rx,
+            shared: shared.clone(),
+            is_source: true,
+        });
+        e.lock();
+        let r = (|| {
+            let props = format!(
+                "media.class=Audio/Source node.name={SOURCE_NAME} node.description={} \
+                 media.name={} node.virtual=true priority.session=0 priority.driver=0 \
+                 device.icon-name=audio-input-microphone {}",
+                quote(SOURCE_DESCRIPTION),
+                quote(SOURCE_DESCRIPTION),
+                e.common
+            );
+            e.source = Some(e.make(
+                source_ctx,
+                "Safyre Voice",
+                &props,
+                &OUTPUT_EVENTS,
+                SPA_DIRECTION_OUTPUT,
+                PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+            )?);
+            e.connect_capture()?;
+            if p.monitor {
+                e.connect_monitor()?;
+            }
+            Ok::<(), String>(())
+        })();
+        e.unlock();
+        r.map(|_| e)
+    }
+
+    fn lock(&self) {
+        unsafe { (self.lib.pw_thread_loop_lock)(self.tl) }
+    }
+
+    fn unlock(&self) {
+        unsafe { (self.lib.pw_thread_loop_unlock)(self.tl) }
+    }
+
+    /// Create and connect a stream whose callback data is `ctx`.
+    fn make<T: HasStream>(
+        &self,
+        mut ctx: Box<T>,
+        name: &str,
+        props: &str,
+        events: &'static pw_stream_events,
+        dir: u32,
+        flags: u32,
+    ) -> Result<Node<T>, String> {
+        let data = &mut *ctx as *mut T as *mut c_void;
+        let s = create_stream(self.lib, self.tl, data, name, props, events, dir, flags)?;
+        ctx.set_stream(s);
+        Ok(Node { stream: s, ctx })
+    }
+
+    fn connect_capture(&mut self) -> Result<(), String> {
+        let ctx = self.parked_capture.take().ok_or("capture busy")?;
+        let target = match &self.input {
+            Some(t) => format!("target.object={}", quote(t)),
+            None => String::new(),
+        };
+        let props = format!(
+            "media.type=Audio media.category=Capture node.name=safyre_voice_input \
+             node.description={} {target} {}",
+            quote("Safyre Voice input"),
+            self.common
+        );
+        match self.make(
+            ctx,
+            "Safyre Voice input",
+            &props,
+            &CAPTURE_EVENTS,
+            SPA_DIRECTION_INPUT,
+            PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+        ) {
+            Ok(n) => {
+                self.capture = Some(n);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn connect_monitor(&mut self) -> Result<(), String> {
+        let ctx = self.parked_monitor.take().ok_or("monitor busy")?;
+        let target = match &self.monitor_target {
+            Some(t) => format!("target.object={}", quote(t)),
+            None => String::new(),
+        };
+        let props = format!(
+            "media.type=Audio media.category=Playback node.name=safyre_voice_monitor \
+             node.description={} {target} {}",
+            quote("Safyre Voice monitor"),
+            self.common
+        );
+        self.monitor = Some(self.make(
+            ctx,
+            "Safyre Voice monitor",
+            &props,
+            &OUTPUT_EVENTS,
+            SPA_DIRECTION_OUTPUT,
+            PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+        )?);
+        Ok(())
+    }
+
+    fn destroy<T: HasStream>(&self, n: Node<T>) -> Box<T> {
+        unsafe { (self.lib.pw_stream_destroy)(n.stream) };
+        let mut ctx = n.ctx;
+        ctx.set_stream(std::ptr::null_mut());
+        ctx
+    }
+
+    /// Push new settings to the audio thread; reconnects capture/monitor
+    /// when their device or the monitor switch changed.
+    pub fn update(&mut self, p: &Params) -> Result<(), String> {
+        self.shared.set_params(p);
+        let mut r = Ok(());
+        self.lock();
+        if p.input_device != self.input {
+            self.input = p.input_device.clone();
+            if let Some(n) = self.capture.take() {
+                self.parked_capture = Some(self.destroy(n));
+            }
+            r = self.connect_capture();
+        }
+        let want_monitor = p.monitor;
+        if p.monitor_device != self.monitor_target || !want_monitor {
+            self.monitor_target = p.monitor_device.clone();
+            if let Some(n) = self.monitor.take() {
+                let mut ctx = self.destroy(n);
+                // forget stale monitor audio
+                let k = ctx.from.slots();
+                if let Ok(c) = ctx.from.read_chunk(k) {
+                    c.commit_all();
+                }
+                self.parked_monitor = Some(ctx);
+            }
+        }
+        if want_monitor && self.monitor.is_none() && r.is_ok() {
+            r = self.connect_monitor();
+        }
+        self.unlock();
+        r
+    }
+
+    pub fn source_node_id(&self) -> Option<u32> {
+        let n = self.source.as_ref()?;
+        self.lock();
+        let id = unsafe { (self.lib.pw_stream_get_node_id)(n.stream) };
+        self.unlock();
+        (id != PW_ID_ANY).then_some(id)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.lock();
+        if let Some(n) = self.capture.take() {
+            self.destroy(n);
+        }
+        if let Some(n) = self.monitor.take() {
+            self.destroy(n);
+        }
+        if let Some(n) = self.source.take() {
+            self.destroy(n);
+        }
+        self.unlock();
+        unsafe {
+            (self.lib.pw_thread_loop_stop)(self.tl);
+            (self.lib.pw_thread_loop_destroy)(self.tl);
+        }
+    }
+}
+
+pub(crate) trait HasStream {
+    fn set_stream(&mut self, s: *mut pw_stream);
+}
+
+impl HasStream for CapCtx {
+    fn set_stream(&mut self, s: *mut pw_stream) {
+        self.stream = s;
+    }
+}
+
+impl HasStream for OutCtx {
+    fn set_stream(&mut self, s: *mut pw_stream) {
+        self.stream = s;
+    }
+}
