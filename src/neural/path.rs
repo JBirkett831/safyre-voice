@@ -3,14 +3,18 @@
 //! 48 kHz in → `Down3` → 208-sample chunks → model (inline, or the worker
 //! thread over SPSC rings) → `Up3` → 48 kHz out.
 //!
-//! Output runs on a fixed schedule: output 16 kHz chunk `s` is needed
-//! `PRIME` 48 kHz samples after input chunk `s` started, i.e. one chunk
-//! (624) plus `MARGIN_MS`. So the delay x→y is always exactly
-//! [`NeuralPath::latency_samples`], whatever the backend. If a chunk is not
-//! there when needed (worker late) the output decays from its last value to
-//! silence over `FADE` samples, `late` is counted once, and the late chunk is
-//! discarded when it shows up; the next chunk that arrives in time fades back
-//! in. Never the dry input.
+//! **Fixed schedule, no re-prime after starvation.** Output 16 kHz chunk `s`
+//! is needed `624 + margin` 48 kHz samples after input chunk `s` started
+//! (margin from [`margin_for_quantum`]), so the delay x→y is always exactly
+//! [`NeuralPath::latency_samples`], for both backends and across starvation.
+//! If a chunk is not there when needed (worker late) the output decays from
+//! its last value to exactly 0 over `FADE` samples, `late` is counted once
+//! per event (not while a model load is pending), and the late chunk is
+//! discarded when it shows up (the worker resets the model across the gap).
+//! The first later chunk that is on time fades back in over `FADE` samples.
+//! The schedule itself never shifts, so "re-priming" after a starvation is
+//! simply waiting for the next on-time chunk; only `stop()` primes from
+//! scratch. Never the dry input.
 //!
 //! The audio-thread methods (`process`, `stop`, `ready`, `latency_samples`)
 //! are wait-free and allocation-free: ring push/pop, atomics and
@@ -24,14 +28,17 @@ use super::llvc::{CHUNK, Llvc};
 use super::resample::{Down3, RESAMPLE_DELAY_48, Up3};
 use super::worker::{Chunk, Model, NeuralState, RING_CHUNKS, WorkerEnds, WorkerShared};
 
-/// Scheduling slack on top of one chunk, for worker compute + wakeup.
+/// Worker compute + wakeup slack, the part of the margin that does not
+/// depend on the audio quantum.
 pub const MARGIN_MS: f32 = 4.0;
 /// Starvation fade-out / fade-in length (2 ms at 48 kHz).
 const FADE: u32 = 96;
 
-/// Margin in 48 kHz samples, a multiple of 3 so output stays on the 16 kHz grid.
-fn margin48() -> u64 {
-    3 * (MARGIN_MS * 16.0).round() as u64
+/// Output margin (48 kHz samples) for an audio quantum: the callback
+/// completes a chunk and consumes output within one call, so the worker only
+/// gets whole quanta; add one quantum to the compute slack.
+pub fn margin_for_quantum(quantum: usize) -> usize {
+    quantum + (MARGIN_MS * 48.0).round() as usize
 }
 
 enum Backend {
@@ -73,33 +80,42 @@ pub struct NeuralPath {
 }
 
 impl NeuralPath {
-    pub fn inline(m: Llvc) -> Self {
-        Self::with_model(Model::Llvc(Box::new(m)))
+    /// Runs `m` synchronously; `margin` in 48 kHz samples (see
+    /// [`margin_for_quantum`]). Same schedule as the worker backend.
+    pub fn inline(m: Llvc, margin: usize) -> Self {
+        Self::with_model(Model::Llvc(Box::new(m)), margin)
     }
 
-    pub(crate) fn with_model(mut model: Model) -> Self {
+    pub(crate) fn with_model(mut model: Model, margin: usize) -> Self {
         model.reset();
         let (out, rx) = rtrb::RingBuffer::new(RING_CHUNKS);
         let shared = Arc::new(WorkerShared::new(NeuralState::Ready));
-        Self::new(Backend::Inline { model, out }, rx, shared)
+        shared.has_model.store(true, Ordering::Release);
+        Self::new(Backend::Inline { model, out }, rx, shared, margin)
     }
 
-    pub fn worker(e: WorkerEnds) -> Self {
+    /// Talks to the worker thread; `margin` in 48 kHz samples.
+    pub fn worker(e: WorkerEnds, margin: usize) -> Self {
         let b = Backend::Worker {
             tx: e.tx,
             thread: e.thread,
         };
-        Self::new(b, e.rx, e.shared)
+        Self::new(b, e.rx, e.shared, margin)
     }
 
-    fn new(backend: Backend, rx: rtrb::Consumer<Chunk>, shared: Arc<WorkerShared>) -> Self {
+    fn new(
+        backend: Backend,
+        rx: rtrb::Consumer<Chunk>,
+        shared: Arc<WorkerShared>,
+        margin: usize,
+    ) -> Self {
         let mut p = NeuralPath {
             backend,
             rx,
             shared,
             down: Down3::new(),
             up: Up3::new(),
-            prime: 3 * CHUNK as u64 + margin48(),
+            prime: (3 * CHUNK + margin) as u64,
             epoch: 0,
             inbuf: [0.0; CHUNK],
             in_len: 0,
@@ -118,15 +134,18 @@ impl NeuralPath {
         p
     }
 
-    /// A model is loaded.
+    /// A usable model is installed (a failed swap keeps the old one).
     pub fn ready(&self) -> bool {
-        self.shared.state() == NeuralState::Ready
+        self.shared.has_model.load(Ordering::Acquire)
     }
 
     /// 48 kHz in, 48 kHz out (same length). Returns true when every sample
-    /// of `y48` is on the neural schedule; false while priming (then `y48`
-    /// is zeros, except a block straddling the end of priming, whose tail
-    /// already holds the first neural samples).
+    /// of `y48` is neural-path output (including faded silence while
+    /// starving); false while priming. A false block is all zeros, except
+    /// the one block straddling the end of priming: it returns false but its
+    /// tail already holds the first neural samples (priming ends at an exact
+    /// sample, not a block edge, to keep the latency exact). Callers keep
+    /// their previous source for any block that returned false.
     pub fn process(&mut self, x48: &[f32], y48: &mut [f32]) -> bool {
         debug_assert_eq!(x48.len(), y48.len());
         let full = self.pos >= self.prime;
@@ -247,6 +266,9 @@ impl NeuralPath {
     fn next_chunk(&mut self, seq: u32) {
         let key = self.key(seq);
         self.shared.need.store(key, Ordering::Release);
+        // Read before peeking: if no load is pending now, a chunk the worker
+        // pushed before clearing the flag is visible to the peek below.
+        let loading = self.shared.loading.load(Ordering::Acquire);
         // Drop stale chunks (late ones we already skipped, older generations).
         while self.rx.peek().is_ok_and(|c| c.key < key) {
             let _ = self.rx.pop();
@@ -266,7 +288,10 @@ impl NeuralPath {
                 self.starving = true;
                 self.ramp = 0;
                 self.from = self.last;
-                self.shared.late.fetch_add(1, Ordering::Relaxed);
+                // A model swap is not lateness.
+                if !loading {
+                    self.shared.late.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -283,6 +308,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const BLOCK: usize = 128;
+    /// Margin used by the tests (quantum 128).
+    const M: usize = 128 + 192;
 
     fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         let t = Instant::now();
@@ -307,7 +334,7 @@ mod tests {
         w.load_identity();
         let sh = w.shared();
         wait_for("identity", || sh.state() == NeuralState::Ready);
-        (w, NeuralPath::worker(e), sh)
+        (w, NeuralPath::worker(e, M), sh)
     }
 
     fn load(name: &str) -> Option<Llvc> {
@@ -346,7 +373,7 @@ mod tests {
     }
 
     fn prime() -> usize {
-        3 * CHUNK + 3 * (MARGIN_MS * 16.0).round() as usize
+        3 * CHUNK + M
     }
 
     /// Max |y[n] - x[n - d]| for n in `from..`.
@@ -372,14 +399,28 @@ mod tests {
 
     #[test]
     fn latency_value() {
-        let p = NeuralPath::with_model(Model::Identity);
+        let p = NeuralPath::with_model(Model::Identity, M);
         assert_eq!(p.latency_samples(), (prime() + RESAMPLE_DELAY_48) as f32);
-        assert_eq!(p.latency_samples(), 624.0 + 192.0 + 64.0);
+        assert_eq!(p.latency_samples(), 624.0 + 320.0 + 64.0);
+        assert_eq!(margin_for_quantum(128), M);
+        assert_eq!(margin_for_quantum(1024), 1024 + 192);
+    }
+
+    /// Exact delay for margins that are not multiples of 3 too.
+    #[test]
+    fn identity_delay_equals_latency_any_margin() {
+        for m in [0, 100, 191, 1216] {
+            let mut p = NeuralPath::with_model(Model::Identity, m);
+            assert_eq!(p.latency_samples(), (624 + m + RESAMPLE_DELAY_48) as f32);
+            let x = sine(1000.0, 24_000);
+            let (y, _) = run(&mut p, &x, |_| {});
+            assert_delay(&x, &y, p.latency_samples() as usize);
+        }
     }
 
     #[test]
     fn identity_delay_equals_latency_inline() {
-        let mut p = NeuralPath::with_model(Model::Identity);
+        let mut p = NeuralPath::with_model(Model::Identity, M);
         let x = sine(1000.0, 24_000);
         let (y, _) = run(&mut p, &x, |_| {});
         assert_delay(&x, &y, p.latency_samples() as usize);
@@ -411,7 +452,7 @@ mod tests {
 
     #[test]
     fn priming_returns_false_then_true() {
-        let mut p = NeuralPath::with_model(Model::Identity);
+        let mut p = NeuralPath::with_model(Model::Identity, M);
         let a = check_priming(&mut p, &mut |_| {});
         p.stop();
         let b = check_priming(&mut p, &mut |_| {});
@@ -432,7 +473,7 @@ mod tests {
             return;
         };
         let x = sentence();
-        let mut p = NeuralPath::inline(a);
+        let mut p = NeuralPath::inline(a, M);
         let (y, _) = run(&mut p, &x, |_| {});
 
         let mut down = Down3::new();
@@ -454,14 +495,14 @@ mod tests {
     fn worker_matches_inline() {
         let Some(a) = load("llvc") else { return };
         let x = sentence();
-        let mut pi = NeuralPath::inline(a);
+        let mut pi = NeuralPath::inline(a, M);
         let (yi, _) = run(&mut pi, &x, |_| {});
 
         let (w, e) = Worker::spawn();
         let sh = w.shared();
         w.load("llvc");
         wait_for("llvc", || sh.state() == NeuralState::Ready);
-        let mut pw = NeuralPath::worker(e);
+        let mut pw = NeuralPath::worker(e, M);
         let (yw, _) = run(&mut pw, &x, |p| catch_up(p, &sh));
         assert_eq!(pi.latency_samples(), pw.latency_samples());
         let from = pw.latency_samples() as usize;
@@ -555,7 +596,7 @@ mod tests {
         let sh = w.shared();
         w.load("llvc");
         wait_for("llvc", || sh.state() == NeuralState::Ready);
-        let mut p = NeuralPath::worker(e);
+        let mut p = NeuralPath::worker(e, M);
         let x = crate::synth::vowel(48_000.0, 120.0, &[700.0, 1220.0, 2600.0], 3.0, 0.5);
         let mut y = vec![0.0; x.len()];
         let mut s = 0;
@@ -565,13 +606,13 @@ mod tests {
             s += BLOCK;
         }
         w.load("llvc_nc");
-        let mut worst = Duration::ZERO;
+        let mut times = Vec::new();
         // Real-time pacing while the worker is busy loading.
         while sh.state() != NeuralState::Ready {
             assert!(s + BLOCK <= x.len(), "load took too long");
             let t = Instant::now();
             p.process(&x[s..s + BLOCK], &mut y[s..s + BLOCK]);
-            worst = worst.max(t.elapsed());
+            times.push(t.elapsed());
             s += BLOCK;
             std::thread::sleep(Duration::from_micros(2667));
         }
@@ -579,14 +620,22 @@ mod tests {
         while s + BLOCK <= x.len() {
             let t = Instant::now();
             p.process(&x[s..s + BLOCK], &mut y[s..s + BLOCK]);
-            worst = worst.max(t.elapsed());
+            times.push(t.elapsed());
             catch_up(&p, &sh);
             s += BLOCK;
         }
-        assert!(
-            worst < Duration::from_millis(1),
-            "process blocked {worst:?}"
-        );
+        // The audio side never waits on the swap. Wall-clock on a normally
+        // scheduled test thread: judge the median, allow one preemption.
+        times.sort();
+        let (median, worst) = (times[times.len() / 2], *times.last().unwrap());
+        let slow = times
+            .iter()
+            .filter(|&&d| d > Duration::from_millis(1))
+            .count();
+        eprintln!("process: median {median:?}, worst {worst:?}, {slow} > 1 ms");
+        assert!(median < Duration::from_micros(200), "median {median:?}");
+        assert!(slow <= 1, "{slow} calls > 1 ms (worst {worst:?})");
+        assert_eq!(sh.late.load(Ordering::Relaxed), 0, "a swap is not lateness");
         // Output is flowing again within 50 ms of the new model being ready
         // (and stays flowing).
         let tail = &y[ready_at + 2400..s];
@@ -601,11 +650,114 @@ mod tests {
         );
     }
 
+    /// Feeds `n` blocks of a 1 kHz sine with catch-up; returns (x, y).
+    fn flow(p: &mut NeuralPath, sh: &WorkerShared, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let x = sine(1000.0, n * BLOCK);
+        let (y, _) = run(p, &x, |p| catch_up(p, sh));
+        (x, y)
+    }
+
+    #[test]
+    fn failed_swap_keeps_old_model() {
+        let (w, mut p, sh) = ident_worker();
+        flow(&mut p, &sh, 40);
+        w.load("nope");
+        wait_for("load", || sh.state() != NeuralState::Loading);
+        assert_eq!(sh.state(), NeuralState::Missing);
+        assert!(!sh.error.lock().unwrap().is_empty());
+        assert!(p.ready(), "old model must keep running");
+        p.stop();
+        let (x, y) = flow(&mut p, &sh, 100);
+        assert_delay(&x, &y, p.latency_samples() as usize);
+        assert_eq!(sh.late.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn back_to_back_loads_end_in_latest_state() {
+        let (w, e) = Worker::spawn();
+        let sh = w.shared();
+        let p = NeuralPath::worker(e, M);
+        // Identity then a missing file: ends Missing, identity still usable.
+        w.load_identity();
+        w.load("nope");
+        assert_eq!(sh.state(), NeuralState::Loading);
+        wait_for("loads", || sh.state() != NeuralState::Loading);
+        assert_eq!(sh.state(), NeuralState::Missing);
+        assert!(p.ready());
+
+        // Missing file then identity: never reports the first result.
+        let (w, e) = Worker::spawn();
+        let sh = w.shared();
+        let p = NeuralPath::worker(e, M);
+        w.load("nope");
+        w.load_identity();
+        wait_for("loads", || sh.state() != NeuralState::Loading);
+        assert_eq!(sh.state(), NeuralState::Ready);
+        assert!(p.ready());
+        assert!(sh.error.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn swap_gap_is_not_late() {
+        let (w, mut p, sh) = ident_worker();
+        flow(&mut p, &sh, 40);
+        // The stall hook also holds commands: the load stays pending.
+        sh.stall.store(true, Ordering::Release);
+        w.load_identity();
+        let x = sine(1000.0, 40 * BLOCK);
+        let mut y = vec![0.0; BLOCK];
+        let mut silent = false;
+        for b in x.chunks(BLOCK) {
+            p.process(b, &mut y);
+            silent |= y.iter().all(|&v| v == 0.0);
+        }
+        assert!(silent, "the load gap should starve");
+        sh.stall.store(false, Ordering::Release);
+        wait_for("swap", || sh.state() == NeuralState::Ready);
+        let (x, y) = flow(&mut p, &sh, 60);
+        assert_delay(&x[..], &y[..], p.latency_samples() as usize);
+        assert_eq!(sh.late.load(Ordering::Relaxed), 0, "swap counted as late");
+        // A real stall afterwards still counts.
+        sh.stall.store(true, Ordering::Release);
+        let mut yb = [0.0f32; BLOCK];
+        for b in x.chunks(BLOCK) {
+            p.process(b, &mut yb);
+        }
+        assert_eq!(sh.late.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn gap_resets_model() {
+        let (_w, mut p, sh) = ident_worker();
+        flow(&mut p, &sh, 40);
+        let base = sh.resets.load(Ordering::Acquire);
+        flow(&mut p, &sh, 40);
+        assert_eq!(
+            sh.resets.load(Ordering::Acquire),
+            base,
+            "reset without a gap"
+        );
+        // Stall long enough for the reader to skip chunks.
+        sh.stall.store(true, Ordering::Release);
+        let x = sine(1000.0, 40 * BLOCK);
+        let mut y = vec![0.0; BLOCK];
+        for b in x.chunks(BLOCK) {
+            p.process(b, &mut y);
+        }
+        sh.stall.store(false, Ordering::Release);
+        flow(&mut p, &sh, 40);
+        assert!(
+            sh.resets.load(Ordering::Acquire) > base,
+            "no reset after a gap"
+        );
+        assert_eq!(sh.late.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn missing_model_state() {
         let (w, e) = Worker::spawn();
         let sh = w.shared();
-        let p = NeuralPath::worker(e);
+        let p = NeuralPath::worker(e, M);
         w.load("nope");
         wait_for("load", || sh.state() != NeuralState::Loading);
         assert!(matches!(
