@@ -4,7 +4,7 @@
 //! evaluated polyphase. Fixed-size state, no allocation after `new`.
 
 /// FIR length (odd, symmetric => linear phase).
-const TAPS: usize = 61;
+const TAPS: usize = 65;
 /// Group delay of one filter pass, in 48 kHz samples.
 const HALF: usize = (TAPS - 1) / 2;
 /// Combined group delay of `Down3` + `Up3` in 48 kHz samples.
@@ -13,7 +13,7 @@ pub const RESAMPLE_DELAY_48: usize = 2 * HALF;
 const PHASE_LEN: usize = TAPS.div_ceil(3);
 
 const CUTOFF_HZ: f64 = 8_500.0;
-const KAISER_BETA: f64 = 5.65;
+const KAISER_BETA: f64 = 6.0;
 
 fn bessel_i0(x: f64) -> f64 {
     let (mut sum, mut term) = (1.0, 1.0);
@@ -153,11 +153,10 @@ impl Up3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::PI;
 
     fn sine(f: f32, n: usize) -> Vec<f32> {
         (0..n)
-            .map(|i| (2.0 * PI * f * i as f32 / 48_000.0).sin())
+            .map(|i| (2.0 * std::f64::consts::PI * f as f64 * i as f64 / 48_000.0 + 0.3).cos() as f32)
             .collect()
     }
 
@@ -188,17 +187,72 @@ mod tests {
         }
     }
 
+    /// Magnitude response (dB) of the designed FIR at `f` Hz (48 kHz rate).
+    fn response_db(h: &[f32], f: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * f / 48_000.0;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (k, &c) in h.iter().enumerate() {
+            re += c as f64 * (w * k as f64).cos();
+            im -= c as f64 * (w * k as f64).sin();
+        }
+        20.0 * re.hypot(im).log10()
+    }
+
+    #[test]
+    fn stopband_response() {
+        let h = design();
+        let mut worst = f64::NEG_INFINITY;
+        let mut f = 10_000.0;
+        while f <= 24_000.0 {
+            worst = worst.max(response_db(&h, f));
+            f += 5.0;
+        }
+        assert!(worst <= -60.5, "worst stopband {worst} dB");
+        let mut f = 100.0;
+        while f <= 7_000.0 {
+            assert!(response_db(&h, f).abs() <= 0.1, "passband at {f}");
+            f += 10.0;
+        }
+    }
+
     #[test]
     fn stopband() {
-        let mut f = 10_000.0;
+        // Signal-based check, off-grid frequencies and cosine phase.
+        let mut f = 10_037.0;
         while f <= 20_000.0 {
             let x = sine(f, 24_000);
             let mut d = Down3::new();
             let y: Vec<f32> = x.iter().filter_map(|&s| d.push(s)).collect();
             let g = 20.0 * (rms(&y[2000..7000]) / rms(&x[6000..21_000])).log10();
             assert!(g <= -60.0, "{f} Hz: {g} dB");
-            f += 250.0;
+            f += 211.0;
         }
+        // Exactly 16 kHz aliases to DC.
+        let x = sine(16_000.0, 24_000);
+        let mut d = Down3::new();
+        let y: Vec<f32> = x.iter().filter_map(|&s| d.push(s)).collect();
+        assert!(y[2000..7000].iter().all(|v| v.abs() < 1e-3 * 1.5));
+    }
+
+    #[test]
+    fn reset_matches_fresh() {
+        let x = sine(1234.0, 3000);
+        let want = roundtrip(&x);
+        let (mut d, mut u) = (Down3::new(), Up3::new());
+        for &s in &x[..777] {
+            if let Some(y) = d.push(s) {
+                u.push(y);
+            }
+        }
+        d.reset();
+        u.reset();
+        let mut got = Vec::new();
+        for &s in &x {
+            if let Some(y) = d.push(s) {
+                got.extend_from_slice(&u.push(y));
+            }
+        }
+        assert_eq!(got, want);
     }
 
     #[test]
