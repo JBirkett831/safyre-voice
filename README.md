@@ -3,7 +3,8 @@
 Live male → feminine voice changer for Linux (PipeWire). It shows up as a
 microphone called **Safyre Voice** that Discord, OBS, browsers and any other
 app can pick. Pure DSP on the CPU (about 1.5 % of one core), no neural
-models, about 18 ms from microphone signal to virtual mic for voiced speech.
+models, about 14 ms from microphone signal to virtual mic for voiced speech
+(plus the microphone's own buffering).
 
 ## Use
 
@@ -19,7 +20,9 @@ program exits or crashes; nothing is left behind and default devices are
 never changed (the virtual mic has `priority.session = 0`).
 
 Window: the big circle switches the effect on/off (off = your own voice
-passes through, so the virtual mic keeps working). Presets **Natural**,
+passes through, so the virtual mic keeps working). **Tune to my voice**
+listens to you read a sentence (~6 s) and sets the pitch target and
+formant shift for your voice. Presets **Natural**,
 **Soft**, **Bright**, **Subtle**; sliders for pitch (target in Hz or
 semitones), formants, melody (intonation range), breath, brightness and,
 under *More settings*, low formants (extra F1 lift), chest, de-ess, noise
@@ -33,7 +36,8 @@ Other modes:
 ```
 safyre-voice --process IN.wav OUT.wav [--preset P] [--set key=value]...
 safyre-voice --analyze A.wav [B.wav...]   F0, LPC formants, level, DC, HF; B vs A ratios
-safyre-voice --eval CORPUS [--preset P]   female/naturalness metrics on real speech
+safyre-voice --eval CORPUS [--preset P] [--room SNR,RT60[,LEVEL]] [--calibrate]
+                                          female/naturalness metrics on real speech
 safyre-voice --metrics A.wav...           HNR, jitter, shimmer, roughness, ticks
 safyre-voice --list-devices               PipeWire node names for --input / settings
 safyre-voice --headless [--input NODE] [--monitor] [--seconds S]
@@ -58,7 +62,9 @@ pointing at this checkout's release binary (`--remove` undoes it).
   first formant region is lifted a further ×1.15 (per-grain spectral
   envelope warp), as in real female voices, where F1 differs most.
 * **Smoothness**: consecutive output cycles crossfade between neighbouring
-  input cycles instead of repeating/skipping them (less roughness).
+  input cycles instead of repeating/skipping them, the output period is
+  smoothed (no inherited jitter) and cycle-to-cycle level wobble is evened
+  out (less roughness).
 * **Colour**: less chest (low shelf), more brightness (high shelf), optional
   aspiration noise that follows the voice envelope, wider intonation,
   de-esser, a zero-latency limiter, input high-pass and noise gate.

@@ -8,14 +8,18 @@ and a recorder stream records the "Safyre Voice" virtual mic, all in one
 driver group. Latency = time between the signal crossing a threshold in the
 test source and in the recording (median of 8–9 events).
 
-| quantum | bypass (buffering only) | unvoiced (noise burst) | voiced (level step inside a 110 Hz vowel), before → now |
+| quantum | bypass (buffering only) | unvoiced (noise burst) | voiced (level step inside a 110 Hz vowel) |
 |--------:|------:|------:|------:|
-| 64      | 1.3 ms | 11.4 ms | 20.8 → 17.4 ms |
-| 128 (default) | 2.7 ms | 11.4 ms | 20.9 → 18.1 ms |
-| 256     | 5.4 ms | 11.4 ms | 22.2 → 18.4 ms |
+| 64      | 1.3 → 0.1 ms | 11.4 → 10.1 ms | 20.8 → 17.4 → 15.9 ms |
+| 128 (default) | 2.7 → 0.1 ms | 11.4 → 8.8 ms | 20.9 → 18.1 → 13.8 ms |
+| 256     | 5.4 → 0.1 ms | 11.4 → 6.2 ms | 22.2 → 18.4 → 13.7 ms |
 
-"Before" is 82a3c78; "now" has 0.75-period grains and the grain crossfade
-(see the real-speech section). Algorithmic part: unvoiced grains
+Voiced column: 82a3c78 → 0e074af (0.75-period grains, grain crossfade) →
+now (triggered virtual mic, see "Round 3" below). Bypass and unvoiced:
+0e074af → now. The test source is a virtual node inside the graph, so
+these numbers exclude the capture device's own period (≈ one quantum with
+a real microphone): with it, 64 / 128 / 256 come to about 17 / 16.5 / 19 ms
+voiced, so 128 stays the default. Algorithmic part: unvoiced grains
 `h_o + h_a` = 256 + 294 samples (11.5 ms); voiced grains about
 `h_o + h_a + 0.5·T`. Because grains are taken from the newest complete input, a larger
 quantum mostly replaces algorithmic delay rather than adding to it.
@@ -181,3 +185,118 @@ Steps, each measured on the full eval (only kept ones are in the code):
 Live path with the new chain (`scripts/live-test.sh`, bdl_a0001): F0 194
 Hz, HNR 7.9 dB, jitter 1.85 %, same as offline (196 Hz, 8.0 dB, 2.13 %);
 no test nodes left.
+
+## Round 3 (2026-12-07): roughness, onsets, latency, rooms, calibration
+
+Same corpus and `--eval` as above (Natural preset). New eval output lines:
+*voicing onsets* (input voicing starts with ≥ 53 ms of voice after ≥ 11 ms
+of silence; median time until the output tracker reports a pitch above
+1.3× the input's, which includes the output tracker's own lag),
+*dropouts* (active input frames whose output is > 20 dB quieter, i.e.
+speech the gate cut), *pauses out/in*, voicing edges. `--room SNR,RT60[,LEVEL]`
+convolves the test files with a synthetic RIR (direct path, exponential
+noise tail 4 dB below it) and adds pink noise; `--calibrate` tunes each
+test speaker on their first three sentences.
+
+### Before / after
+
+| | F0 Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | HNR dB | jitter % | shimmer % | SHR dB | doubling % | female % F0+MFCC / MFCC (frames) | ticks/s | onset ms |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 115 | 4.0 | 91.3 | 378 | 1825 | 2906 | 12.4 | 2.03 | 8.3 | -12.4 | 3.0 | 14 / 28 | 1.71 | – |
+| real female | 185 | 2.5 | 5.0 | 554 | 2005 | 3168 | 18.2 | 1.42 | 5.0 | -31.1 | 0.6 | 90 / 81 | 0.93 | – |
+| converted, 0e074af | 185 | 3.5 | 7.5 | 537 | 2023 | 3184 | 11.5 | 1.95 | 6.8 | -22.7 | 1.4 | 80 / 73 | 0.71 | 32.0 |
+| **converted, now** | 190 | 3.1 | 5.3 | 541 | 2035 | 3192 | 13.2 | 1.45 | 6.2 | -26.4 | 1.3 | 85 / 74 | 0.64 | 24.0 |
+| now + "Tune to my voice" per speaker | 192 | 3.5 | 5.0 | 557 | 2057 | 3240 | 12.9 | 1.46 | 6.2 | -26.2 | 1.4 | 86 / 76 | 0.65 | 24.0 |
+
+Utterance-level female stays 100 % (F0+MFCC) / 99 % (MFCC only). Per
+speaker now (F0+MFCC / MFCC only): awb 85/77, bdl 86/80, jmk 87/78,
+ksp 84/65, rms 78/69; with calibration awb 87/79, bdl 89/83, jmk 87/78,
+ksp 84/66, rms 82/74.
+
+### Where the roughness came from (attribution, 0e074af code)
+
+| setting | HNR dB | jitter % | shimmer % |
+|---|--:|--:|--:|
+| input (real male) | 12.4 | 2.03 | 8.3 |
+| identity: 0 st, formant 1, no F1 lift, flat colour, no breath | 12.6 | 2.35 | 9.1 |
+| pitch only (formant 1, no lift, flat, no breath) | 13.5 | 2.07 | 6.5 |
+| formant only (0 st), Natural colour | 11.0 | 1.85 | 8.8 |
+| Natural, no F1 lift | 12.0 | 1.92 | 6.6 |
+| Natural, breath 0 | 11.6 | 1.96 | 6.8 |
+| Natural, intonation 0 | 12.3 | 1.77 | 6.8 |
+| Natural | 11.5 | 1.95 | 6.8 |
+
+The analysis/resynthesis itself is not biased on HNR (identity 12.6 vs
+input 12.4) but adds jitter (+0.3) from integer mark spacing. The HNR
+deficit vs the real female comes from the formant warp (≈ 1.5 dB from the
+grain resampling, 0.5 dB from the per-grain F1 lift) and the intonation
+expansion (0.8 dB), not from breath noise. The real female's 18.2 dB is
+partly the speakers (the four training females read at 14.4 dB).
+
+### Steps (each measured on the full eval; only kept ones are in the code)
+
+| change | result | kept |
+|---|---|---|
+| output period smoothing, one-pole 0.5 / 0.7 / **0.8** / 0.85 / 0.9 per grain | HNR 12.4 / 12.8 / **13.2** / 13.5 / 13.9 dB, jitter 1.59 / 1.46 / **1.37** / 1.28 / 1.24 %, SHR −24.7 … −26.5 dB, female 81–83 % | 0.8 (jitter at the real female level; stronger smoothing makes it flatter than a real voice and slows pitch following) |
+| hop from the crossfaded cycles' period instead of the newest mark's | identical numbers (the crossfade target is almost always next to the newest mark) | no |
+| per-grain envelope (F1 lift) smoothed over grains, 0.5 | no change | no |
+| cepstral lifter 0.35 T instead of 0.6 T | HNR −0.3, F1 −35 Hz, female −4 % | no |
+| shimmer: grain gain toward a smoothed grain level (k 0.5, strength 1, ±3.5 dB jumps pass) | shimmer 6.7 → 6.3 %, rest unchanged | yes |
+| same with k 0.3 | shimmer 6.0 %, HNR −0.2 dB | no |
+| fast onset: 2-period NCC check while unvoiced (0.9 / 0.8) | octave errors: F0 175 / 168 Hz, F0<140 9.6 / 16 %, doubling 3.9 / 5.9 % | no |
+| fast onset: accept 1 YIN frame with aperiodicity < 0.1 | onset 32 → 29.3 ms, F0<140 −0.3 | (part of the next) |
+| + while unvoiced, YIN on the newest 96 / **64** samples (12 kHz) + longest lag, aperiodicity < 0.1 | onset 26.7 / **24.0** ms, F0<140 5.6 / 5.9 %, HNR 13.1 / 12.9, female 83 / 84 % | 64 |
+| same, aperiodicity < 0.07 | same as 0.1 | no |
+| melody (intonation expansion) 0.2 → **0.1** / 0 | female 85 / 86 %, HNR 13.2 / 13.5, F0 IQR 3.1 / 2.8 st | 0.1 (0 measures best, but CMU females read flatly; the slider is there) |
+| triggered virtual mic (`PW_STREAM_FLAG_TRIGGER`, triggered from the capture callback) | one quantum less everywhere (table at the top); no underruns at 64/128/256 | yes |
+
+### Rooms (simulated laptop mic)
+
+`--room SNR,RT60,LEVEL`; "real" rows are the same rooms applied to the
+real test speakers.
+
+| room | gate | dropouts % | pauses out/in dB | converted F0 / F0<140 % | doubling % | female % F0+MFCC / MFCC | real female F0+MFCC / MFCC |
+|---|---|--:|--:|--:|--:|--:|--:|
+| 30 dB, 0.3 s, −35 dBFS | old (−55 dBFS, 6 dB, 80 ms) | 3.27 | −6.6 | 189 / 4.8 | 1.6 | 87 / 79 | 92 / 83 |
+| 30 dB, 0.3 s, −35 dBFS | −60, 12 dB, 200 ms | 0.36 | −3.9 | 189 / 4.6 | 1.4 | 87 / 80 | |
+| 30 dB, 0.3 s, −35 dBFS | −65, 12 dB, 200 ms | 0.01 | −2.8 | | | | |
+| 30 dB, 0.3 s, −45 dBFS | old | 5.66 | −8.4 | | | | |
+| 30 dB, 0.3 s, −45 dBFS | **−60, 12 dB, 200 ms (new default)** | 2.06 | −5.1 | 189 / 4.3 | 1.4 | 87 / 80 | |
+| 30 dB, 0.3 s, −45 dBFS | −65, 12 dB, 200 ms | 1.78 | −4.9 | | | | |
+| 30 dB, 0.3 s, −45 dBFS | off | 0.01 | – | | | | |
+| 20 dB, 0.4 s, −35 dBFS | new default | 0.00 | 0.0 (noise above the gate) | 190 / 4.1 | 1.2 | 89 / 82 | 94 / 83 |
+
+No octave errors or chopping from noise/reverb: converted F0<140 % stays
+at the real female's level (4–5 %), doubling ≈ the real female's, onsets
+are found as fast as in the dry corpus (21–24 ms); ticks 0.01–0.03 /s
+(the noise masks them). An adaptive gate (threshold 10 dB above a tracked
+noise floor, closing 6 dB above it) cut more speech (4.3–5.0 %) and was
+dropped. In a 20 dB SNR room the noise sits above any sensible gate
+threshold, so the gate stays open; that is better left to the calling
+app's noise suppression than to a gate that would chop speech.
+
+### Calibration ("Tune to my voice")
+
+Rule (src/calib.rs): target 200 Hz × sqrt(F0/118 Hz) within 200–225 Hz;
+formant ratio 1.15 × sqrt(vocal-tract factor) within 1.15–1.22, the
+factor from median LPC F2/F3 vs the corpus male average. A first version
+that also lowered the target (to 185 Hz) and the formant shift (to 1.08)
+for some speakers made them less female (overall 79/72 %, jmk 72/68,
+rms 71/74): the LPC formant estimate over three sentences is not reliable
+enough (jmk reads F2 2426 Hz), and low voices need the full target, so
+both are only raised now.
+
+### Other numbers
+
+* Presets now (female % F0+MFCC / MFCC, F0): Soft 79/69 % (181 Hz), Bright
+  88/79 % (202 Hz), Subtle 58/58 % (167 Hz).
+* `--bench`: real-time factor 0.0295, worst 128-frame block 263 µs.
+* Live (`scripts/live-test.sh`, bdl_a0001): F0 202 Hz, HNR 9.8 dB, jitter
+  1.90 %, no xruns or drops (offline same file: 204 Hz, 9.3 dB, 2.37 %).
+  Defaults unchanged, no test nodes left.
+* Window: offscreen meniscus drop screenshot with the new *Tune to my
+  voice* button, everything inside the oval.
+* Not done: the "voiced-but-unshifted" onset column always reads 0 ms (the
+  output tracker only reports voicing once the shifted pitch dominates its
+  window), so the onset delay column is the useful one; real microphone
+  and real room still untested.
