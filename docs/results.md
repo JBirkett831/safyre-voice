@@ -357,6 +357,8 @@ default devices unchanged, no test nodes left.
 | onset YIN down to 4 / **6** / 8 semitones below the learned F0 | onset 21.3 / **21.3** / 24.0 ms, F0<140 4.5 / **4.7** / 5.3 %, HNR 13.0 / 13.1 / 13.2 | 6 |
 | gate: hold counts down whenever below the threshold (reviewer suggestion) | dropouts 30 dB/−45 dBFS room 1.43 → 3.00 %, 20 dB/−45 dBFS 1.20 → 2.62 % (hold 300 ms: 2.69 %), pauses unchanged | no |
 | gate: keep the 12 dB hysteresis, close after **1 s** / 0.5 s without crossing the threshold | 1.66 / 2.32 % and 1.37 / 1.95 %; a steady background between the levels no longer holds the gate open (test) | 1 s |
+| spectral mode, cepstral lifter 0.75 T / 0.68 T / 0.5 T (default 0.6 T) | HNR 14.4 / 14.2 / 13.0, jitter 1.43 / 1.47 / 1.54 %, but F1 471 / 489 / 519 Hz; on single files F1 falls 20 % (the envelope starts following the harmonics); with boost 1.25 F2 overshoots by 15 % | no |
+| grain crossfade 0.35 T / 0.65 T (default 0.5 T, spectral mode) | HNR 13.2 / 13.9, jitter 1.63 / 1.52 %, latency −0.15 T / +0.15 T | no (0.5 kept) |
 | Calm preset (Natural, melody 0) | F0 IQR 2.9 st, HNR 13.9, jitter 1.50, female 88/76 % | yes (Natural stays default) |
 
 Trade-off of the spectral warp: HNR +0.4 dB and female +2 % at the same
