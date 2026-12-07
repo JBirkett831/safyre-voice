@@ -92,8 +92,8 @@ fn levinson(r: &[f64], order: usize) -> Option<Vec<f64>> {
     Some(a)
 }
 
-/// LPC envelope peaks (Hz) of one frame at sample rate `sr`.
-pub fn lpc_peaks(sr: f32, frame: &[f32], order: usize) -> Vec<f32> {
+/// LPC polynomial (a[0] = 1) of a Hamming-windowed frame.
+pub fn lpc(frame: &[f32], order: usize) -> Option<Vec<f64>> {
     let n = frame.len();
     let w: Vec<f64> = frame
         .iter()
@@ -108,21 +108,29 @@ pub fn lpc_peaks(sr: f32, frame: &[f32], order: usize) -> Vec<f32> {
         *rv = (0..n - lag).map(|i| w[i] * w[i + lag]).sum();
     }
     r[0] *= 1.0 + 1e-9;
-    let Some(a) = levinson(&r, order) else {
+    levinson(&r, order)
+}
+
+/// LPC power envelope 1/|A(e^jw)|^2 at frequency `f`.
+fn lpc_power(a: &[f64], sr: f32, f: f64) -> f64 {
+    let wv = 2.0 * std::f64::consts::PI * f / sr as f64;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (j, aj) in a.iter().enumerate() {
+        re += aj * (wv * j as f64).cos();
+        im -= aj * (wv * j as f64).sin();
+    }
+    1.0 / (re * re + im * im)
+}
+
+/// LPC envelope peaks (Hz) of one frame at sample rate `sr`.
+pub fn lpc_peaks(sr: f32, frame: &[f32], order: usize) -> Vec<f32> {
+    let Some(a) = lpc(frame, order) else {
         return vec![];
     };
     let step = 5.0f64;
     let nf = (sr as f64 / 2.0 / step) as usize;
     let mag: Vec<f64> = (0..nf)
-        .map(|k| {
-            let wv = 2.0 * std::f64::consts::PI * k as f64 * step / sr as f64;
-            let (mut re, mut im) = (0.0, 0.0);
-            for (j, aj) in a.iter().enumerate() {
-                re += aj * (wv * j as f64).cos();
-                im -= aj * (wv * j as f64).sin();
-            }
-            1.0 / (re * re + im * im)
-        })
+        .map(|k| lpc_power(&a, sr, k as f64 * step))
         .collect();
     let mut peaks = vec![];
     for k in 1..nf - 1 {
@@ -148,9 +156,9 @@ pub struct Formants {
     pub frames: usize,
 }
 
-/// Median F1/F2 over voiced, loud frames. Signal is pre-emphasised,
-/// low-passed and decimated to 12 kHz, 30 ms frames, LPC order 12.
-pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
+/// Voiced, loud analysis frames: pre-emphasised, low-passed, decimated to
+/// 12 kHz, 30 ms long every 10 ms. Returns (rate, frames).
+fn voiced_frames(sr: f32, x: &[f32]) -> (f32, Vec<Vec<f32>>) {
     let decim = 4usize;
     let dsr = sr / decim as f32;
     let mut lp = [
@@ -180,7 +188,7 @@ pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
     }
     let energies: Vec<f32> = frames.iter().map(|&s| rms(&d[s..s + flen])).collect();
     let loudest = energies.iter().cloned().fold(0.0, f32::max);
-    let (mut f1s, mut f2s) = (vec![], vec![]);
+    let mut out = vec![];
     for (fi, &s) in frames.iter().enumerate() {
         if energies[fi] < loudest * 0.1 {
             continue;
@@ -191,7 +199,17 @@ pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
         if f0.get(ti).copied().flatten().is_none() {
             continue;
         }
-        let pk = lpc_peaks(dsr, &d[s..s + flen], 12);
+        out.push(d[s..s + flen].to_vec());
+    }
+    (dsr, out)
+}
+
+/// Median F1/F2 over voiced, loud frames (LPC order 12 at 12 kHz).
+pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
+    let (dsr, frames) = voiced_frames(sr, x);
+    let (mut f1s, mut f2s) = (vec![], vec![]);
+    for fr in &frames {
+        let pk = lpc_peaks(dsr, fr, 12);
         let mut it = pk.into_iter().filter(|&f| f > 200.0);
         if let Some(f1) = it.next()
             && let Some(f2) = it.find(|&f| f > f1 + 150.0)
@@ -221,6 +239,91 @@ fn highpass8(sr: f32, cutoff: f32, x: &[f32]) -> Vec<f32> {
     x.iter()
         .map(|&s| f.iter_mut().fold(s, |acc, b| b.process(acc)))
         .collect()
+}
+
+const WARP_LO: f64 = 250.0;
+const WARP_HI: f64 = 4500.0;
+const WARP_N: usize = 400;
+
+/// Average LPC envelope (dB, per-frame mean removed) of voiced frames on a
+/// log-frequency grid from WARP_LO to WARP_HI.
+fn mean_log_envelope(sr: f32, x: &[f32]) -> Option<Vec<f64>> {
+    let (dsr, frames) = voiced_frames(sr, x);
+    let step = (WARP_HI / WARP_LO).ln() / (WARP_N - 1) as f64;
+    let mut acc = vec![0.0f64; WARP_N];
+    let mut count = 0;
+    for fr in &frames {
+        let Some(a) = lpc(fr, 12) else { continue };
+        let env: Vec<f64> = (0..WARP_N)
+            .map(|k| 10.0 * lpc_power(&a, dsr, WARP_LO * (step * k as f64).exp()).log10())
+            .collect();
+        let m = env.iter().sum::<f64>() / WARP_N as f64;
+        for (s, e) in acc.iter_mut().zip(&env) {
+            *s += e - m;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    // remove the linear trend (spectral tilt) so peaks dominate alignment
+    let n = WARP_N as f64;
+    let mean_k = (n - 1.0) / 2.0;
+    let avg: Vec<f64> = acc.into_iter().map(|v| v / count as f64).collect();
+    let mean_v = avg.iter().sum::<f64>() / n;
+    let (mut sxy, mut sxx) = (0.0, 0.0);
+    for (k, v) in avg.iter().enumerate() {
+        sxy += (k as f64 - mean_k) * (v - mean_v);
+        sxx += (k as f64 - mean_k).powi(2);
+    }
+    let slope = sxy / sxx;
+    Some(
+        avg.iter()
+            .enumerate()
+            .map(|(k, v)| v - mean_v - slope * (k as f64 - mean_k))
+            .collect(),
+    )
+}
+
+/// Formant (spectral envelope) scale factor from `x` to `y`, found by
+/// aligning their average LPC envelopes on a log-frequency axis.
+pub fn envelope_warp(sr: f32, x: &[f32], y: &[f32]) -> Option<f32> {
+    let a = mean_log_envelope(sr, x)?;
+    let b = mean_log_envelope(sr, y)?;
+    let step = (WARP_HI / WARP_LO).ln() / (WARP_N - 1) as f64;
+    let max_shift = ((1.5f64).ln() / step) as i64;
+    let score = |sh: i64| -> f64 {
+        // b(k + sh) ~ a(k): y's envelope is x's moved up by sh bins
+        let mut s = 0.0;
+        let mut n = 0;
+        for k in 0..WARP_N as i64 {
+            let j = k + sh;
+            if j < 0 || j >= WARP_N as i64 {
+                continue;
+            }
+            s += a[k as usize] * b[j as usize];
+            n += 1;
+        }
+        if n < WARP_N as i64 / 2 {
+            f64::MIN
+        } else {
+            s / n as f64
+        }
+    };
+    let mut best = 0i64;
+    for sh in -max_shift..=max_shift {
+        if score(sh) > score(best) {
+            best = sh;
+        }
+    }
+    let (l, c, r) = (score(best - 1), score(best), score(best + 1));
+    let den = l - 2.0 * c + r;
+    let d = if den.abs() > 1e-12 {
+        0.5 * (l - r) / den
+    } else {
+        0.0
+    };
+    Some(((best as f64 + d.clamp(-1.0, 1.0)) * step).exp() as f32)
 }
 
 /// Energy above `cutoff` relative to total, in dB.
@@ -282,6 +385,23 @@ mod tests {
         let b = formants(SR, &synth::vowel(SR, 110.0, &up, 1.0, 0.0)).unwrap();
         assert!((b.f1 / a.f1 - 1.15).abs() < 0.05, "{a:?} {b:?}");
         assert!((b.f2 / a.f2 - 1.15).abs() < 0.04, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn envelope_warp_finds_the_scale() {
+        // NB: across very different F0 (110 vs 190 Hz) LPC harmonic bias
+        // makes this read low (1.085 for a true 1.15), so compare at equal F0.
+        let mut x = vec![];
+        let mut y = vec![];
+        for fm in [synth::MALE_A, synth::MALE_I, synth::MALE_AE, synth::MALE_U] {
+            let up: Vec<f32> = fm.iter().map(|f| f * 1.15).collect();
+            x.extend(synth::vowel(SR, 110.0, &fm, 0.6, 1.0));
+            y.extend(synth::vowel(SR, 110.0, &up, 0.6, 1.0));
+        }
+        let w = envelope_warp(SR, &x, &y).unwrap();
+        assert!((w - 1.15).abs() < 0.04, "{w}");
+        let same = envelope_warp(SR, &x, &x).unwrap();
+        assert!((same - 1.0).abs() < 0.005, "{same}");
     }
 
     #[test]

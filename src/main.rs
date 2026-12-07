@@ -1,3 +1,184 @@
-fn main() {
-    println!("Hello, world!");
+use safyre_voice::dsp::chain::{Voice, process_offline};
+use safyre_voice::{SR, analysis, params, synth, wav};
+use std::path::Path;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Safyre Voice — live male-to-feminine voice changer
+
+usage:
+  safyre-voice                          open the window
+  safyre-voice --headless [--preset P]  run the engine without a window
+  safyre-voice --process IN.wav OUT.wav [--preset P] [--block N] [--set key=value]...
+  safyre-voice --analyze FILE.wav...    F0, formants, levels, clicks
+  safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
+  safyre-voice --bench                  real-time factor of the DSP
+  safyre-voice --measure-latency        end-to-end loopback through PipeWire
+presets: Natural, Soft, Bright, Subtle";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("safyre-voice: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn opt(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn params_for(args: &[String]) -> Result<params::Params, String> {
+    let p = match opt(args, "--preset") {
+        Some(n) => params::preset(&n).ok_or(format!("unknown preset {n}"))?,
+        None => params::load(),
+    };
+    // --set key=value (value parsed as JSON, else taken as a string)
+    let mut v = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+    for (i, a) in args.iter().enumerate() {
+        if a != "--set" {
+            continue;
+        }
+        let kv = args.get(i + 1).ok_or("--set needs key=value")?;
+        let (k, val) = kv.split_once('=').ok_or("--set needs key=value")?;
+        if v.get(k).is_none() {
+            return Err(format!("unknown setting {k}"));
+        }
+        v[k] = serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
+    }
+    let p: params::Params = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    Ok(p.sanitized())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let first = args.first().map(String::as_str).unwrap_or("");
+    match first {
+        "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "--process" => {
+            let (Some(i), Some(o)) = (args.get(1), args.get(2)) else {
+                return Err(USAGE.into());
+            };
+            let p = params_for(args)?;
+            let block: usize = opt(args, "--block")
+                .map(|b| b.parse().map_err(|_| "bad --block"))
+                .transpose()?
+                .unwrap_or(128);
+            let x = wav::read_mono(Path::new(i), SR as u32)?;
+            let y = process_offline(SR, &p, &x, block);
+            wav::write_mono(Path::new(o), SR as u32, &y)?;
+            println!("{} -> {} ({} preset, block {block})", i, o, p.preset);
+            Ok(())
+        }
+        "--analyze" => {
+            let mut first: Option<Vec<f32>> = None;
+            for f in &args[1..] {
+                let x = wav::read_mono(Path::new(f), SR as u32)?;
+                print_analysis(f, &x);
+                match &first {
+                    None => first = Some(x),
+                    Some(a) => {
+                        let fa = analysis::f0_stats(SR, a).median;
+                        let fb = analysis::f0_stats(SR, &x).median;
+                        println!(
+                            "  vs first: F0 x{:.3} ({:+.1} st)  envelope warp x{:.3}",
+                            fb / fa,
+                            12.0 * (fb / fa).log2(),
+                            analysis::envelope_warp(SR, a, &x).unwrap_or(f32::NAN)
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "--synth" => {
+            let o = args.get(1).ok_or(USAGE)?;
+            let mut x = vec![];
+            for (fm, f0) in [
+                (synth::MALE_A, 110.0),
+                (synth::MALE_I, 110.0),
+                (synth::MALE_AE, 110.0),
+                (synth::MALE_U, 110.0),
+            ] {
+                x.extend(synth::vowel(SR, f0, &fm, 1.0, 1.0));
+                x.extend(vec![0.0; 9600]);
+            }
+            wav::write_mono(Path::new(o), SR as u32, &x)
+        }
+        "--bench" => {
+            bench();
+            Ok(())
+        }
+        _ => Err(format!("{USAGE}\n(unknown or not yet available: {first})")),
+    }
+}
+
+fn print_analysis(name: &str, x: &[f32]) {
+    let f0 = analysis::f0_stats(SR, x);
+    let fm = analysis::formants(SR, x);
+    println!("{name}");
+    println!(
+        "  duration {:.2} s  peak {:.3}  active level {:.1} dBFS  dc {:.5}",
+        x.len() as f32 / SR,
+        analysis::peak(x),
+        analysis::active_level_db(SR, x),
+        analysis::dc(x)
+    );
+    println!(
+        "  F0 median {:.1} Hz  (p10 {:.1}, p90 {:.1})  voiced {:.0} %",
+        f0.median,
+        f0.p10,
+        f0.p90,
+        f0.voiced_fraction * 100.0
+    );
+    match fm {
+        Some(f) => println!(
+            "  formants (LPC median) F1 {:.0} Hz  F2 {:.0} Hz  ({} frames)",
+            f.f1, f.f2, f.frames
+        ),
+        None => println!("  formants: none"),
+    }
+    println!(
+        "  energy >14 kHz {:.1} dB  >17 kHz {:.1} dB  HF bursts (>17 kHz) {}",
+        analysis::hf_ratio_db(SR, x, 14000.0),
+        analysis::hf_ratio_db(SR, x, 17000.0),
+        analysis::click_count(SR, x, 17000.0)
+    );
+}
+
+fn bench() {
+    let p = params::Params::default();
+    let mut x = vec![];
+    for _ in 0..5 {
+        x.extend(synth::vowel(SR, 110.0, &synth::MALE_A, 1.5, 1.0));
+        x.extend(synth::white(SR, 0.5, 3).iter().map(|v| v * 0.2));
+    }
+    let mut v = Voice::new(SR, &p);
+    let mut y = vec![0.0; 128];
+    let mut worst = 0f64;
+    let t0 = std::time::Instant::now();
+    for c in x.chunks(128) {
+        let t = std::time::Instant::now();
+        v.process(c, &mut y[..c.len()]);
+        worst = worst.max(t.elapsed().as_secs_f64());
+    }
+    let total = t0.elapsed().as_secs_f64();
+    let dur = x.len() as f64 / SR as f64;
+    println!(
+        "{:.1} s of audio in {:.3} s: real-time factor {:.4} ({:.2} % of one core); \
+         worst 128-frame block {:.1} us of {:.0} us budget",
+        dur,
+        total,
+        total / dur,
+        total / dur * 100.0,
+        worst * 1e6,
+        128.0 / SR as f64 * 1e6
+    );
 }

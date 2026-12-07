@@ -66,6 +66,7 @@ pub struct Shifter {
     pub voiced: bool,
     /// Smoothed algorithmic latency (output position − analysis centre).
     pub latency_samples: f32,
+    kernel: Vec<f32>,
 }
 
 #[inline]
@@ -95,6 +96,7 @@ impl Shifter {
             last_f0_out: 0.0,
             voiced: false,
             latency_samples: 0.0,
+            kernel: sinc_table(),
         }
     }
 
@@ -280,7 +282,7 @@ impl Shifter {
             let d = j as f64 - t_s;
             let w = 0.5 + 0.5 * (d * inv).cos();
             let x = g.centre + d * ratio;
-            let s = self.cubic(x);
+            let s = self.interp(x);
             self.out[idx(j)] += g.gain * w as f32 * s;
         }
         let lat = (t_s - g.centre) as f32;
@@ -294,21 +296,60 @@ impl Shifter {
         }
     }
 
+    /// Band-limited interpolation of the input at fractional position `x`.
     #[inline]
-    fn cubic(&self, x: f64) -> f32 {
+    fn interp(&self, x: f64) -> f32 {
         let i = x.floor();
-        let t = (x - i) as f32;
+        let frac = x - i;
         let i = i as i64;
-        let p0 = self.inp[idx(i - 1)];
-        let p1 = self.inp[idx(i)];
-        let p2 = self.inp[idx(i + 1)];
-        let p3 = self.inp[idx(i + 2)];
-        // Catmull-Rom
-        p1 + 0.5
-            * t
-            * (p2 - p0
-                + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+        let phase = ((frac * PHASES as f64) as usize).min(PHASES - 1);
+        let k = &self.kernel[phase * TAPS..(phase + 1) * TAPS];
+        let base = i - (TAPS as i64 / 2 - 1);
+        let mut acc = 0.0f32;
+        for (t, kv) in k.iter().enumerate() {
+            acc += kv * self.inp[idx(base + t as i64)];
+        }
+        acc
     }
+}
+
+const TAPS: usize = 16;
+const PHASES: usize = 1024;
+
+/// Blackman-windowed sinc table, cutoff 0.9 x Nyquist, rows normalised to
+/// unity DC gain. Row `p` interpolates at fraction `p / PHASES`.
+fn sinc_table() -> Vec<f32> {
+    let mut t = vec![0.0f32; TAPS * PHASES];
+    let cutoff = 0.9f64;
+    let half = TAPS as f64 / 2.0;
+    for p in 0..PHASES {
+        let frac = p as f64 / PHASES as f64;
+        let row = &mut t[p * TAPS..(p + 1) * TAPS];
+        let mut sum = 0.0;
+        for (k, v) in row.iter_mut().enumerate() {
+            // tap k sits at offset (k - (half-1)) from floor(x)
+            let d = (k as f64 - (half - 1.0)) - frac;
+            let s = if d.abs() < 1e-9 {
+                1.0
+            } else {
+                let a = std::f64::consts::PI * d * cutoff;
+                a.sin() / a
+            };
+            let u = (d + half) / (2.0 * half);
+            let w = if (0.0..=1.0).contains(&u) {
+                0.42 - 0.5 * (2.0 * std::f64::consts::PI * u).cos()
+                    + 0.08 * (4.0 * std::f64::consts::PI * u).cos()
+            } else {
+                0.0
+            };
+            *v = (s * w) as f32;
+            sum += s * w;
+        }
+        for v in row.iter_mut() {
+            *v /= sum as f32;
+        }
+    }
+    t
 }
 
 #[cfg(test)]
