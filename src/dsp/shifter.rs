@@ -30,6 +30,10 @@ const WN: usize = 2048;
 /// (input Hz) and gone above `WARP_HI`, log-interpolated between.
 const WARP_LO: f32 = 600.0;
 const WARP_HI: f32 = 3000.0;
+/// One-pole smoothing of the output period, per voiced grain (0 = none).
+/// 0.8 brings the converted jitter to the real female level (CMU ARCTIC:
+/// 1.95 → 1.37 % vs 1.42 %) and follows intonation within a few cycles.
+const PERIOD_SMOOTH: f32 = 0.8;
 /// Largest envelope correction per bin (natural log of amplitude, ±12 dB).
 const WARP_MAX_LN: f32 = 1.4;
 
@@ -221,6 +225,8 @@ pub struct Shifter {
     /// Smoothed algorithmic latency (output position − analysis centre).
     pub latency_samples: f32,
     kernel: Vec<f32>,
+    /// Smoothed output period (voiced hop), 0 when not voiced.
+    out_period: f32,
 }
 
 #[inline]
@@ -257,6 +263,7 @@ impl Shifter {
             voiced: false,
             latency_samples: 0.0,
             kernel: sinc_table(),
+            out_period: 0.0,
         }
     }
 
@@ -273,6 +280,7 @@ impl Shifter {
         self.coast = 0;
         self.voiced = false;
         self.latency_samples = 0.0;
+        self.out_period = 0.0;
     }
 
     /// Process a block. `output` gets as many samples as `input` has.
@@ -436,7 +444,7 @@ impl Shifter {
         for (ni, m) in self.marks.iter().enumerate().rev() {
             let f0 = self.sr / m.period;
             let beta = self.intonation.ratio(f0);
-            let (h_a, h_o, hop) = self.voiced_dims(m.period, beta);
+            let (h_a, h_o, raw_hop) = self.voiced_dims(m.period, beta);
             if m.pos as f32 + h_a > avail as f32 {
                 continue;
             }
@@ -445,6 +453,23 @@ impl Shifter {
                 break;
             }
             let (centre, centre2, mix) = self.pick_marks(ni, h_a, h_o);
+            let period = m.period;
+            // Output period: the analysis periods carry the input's
+            // cycle-to-cycle jitter (and mark-placement noise); a short
+            // causal smoothing of the output period keeps the intonation
+            // but not the jitter. No added latency: only the spacing of
+            // the output marks changes, the content still follows the
+            // input at a constant delay.
+            let mut hop = raw_hop;
+            if self.out_period > 0.0 {
+                hop = self.out_period + (1.0 - PERIOD_SMOOTH) * (hop - self.out_period);
+            }
+            // keep constant overlap with the smoothed hop
+            let (h_a, h_o) = if h_o < hop {
+                (hop * self.alpha, hop)
+            } else {
+                (h_a, h_o)
+            };
             return Grain {
                 centre,
                 centre2,
@@ -456,7 +481,7 @@ impl Shifter {
                 voiced: true,
                 f0_in: f0,
                 f0_out: f0 * beta,
-                period: m.period,
+                period,
             };
         }
         let h_o = UNVOICED_HALF;
@@ -572,8 +597,10 @@ impl Shifter {
             self.last_f0_in = g.f0_in;
             self.last_f0_out = g.f0_out;
             self.last_unvoiced_centre = None;
+            self.out_period = g.hop;
         } else {
             self.last_unvoiced_centre = Some(g.centre);
+            self.out_period = 0.0;
         }
     }
 
@@ -788,6 +815,32 @@ mod tests {
             let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
             assert!(dl.abs() < 2.0, "{st}/{a}: level change {dl} dB");
         }
+    }
+
+    #[test]
+    fn cycle_to_cycle_jitter_is_not_amplified() {
+        // pulse train at 110 Hz with ±2 % random cycle lengths through two
+        // formant resonators
+        let mut nz = crate::dsp::noise::Noise::new(11);
+        let mut res = [
+            crate::dsp::filters::Biquad::resonator(SR, 700.0, 90.0),
+            crate::dsp::filters::Biquad::resonator(SR, 1200.0, 110.0),
+        ];
+        let mut x = vec![0.0f32; (1.5 * SR) as usize];
+        let mut t = 0.0f32;
+        while (t as usize) < x.len() {
+            x[t as usize] = 1.0;
+            t += SR / 110.0 * (1.0 + 0.02 * nz.sample());
+        }
+        for v in x.iter_mut() {
+            *v = res.iter_mut().fold(*v, |a, f| f.process(a));
+        }
+        let peak = analysis::peak(&x);
+        x.iter_mut().for_each(|v| *v *= 0.5 / peak);
+        let y = run(&mut shifter(7.0, 1.15), &x, 128);
+        let (ji, _) = crate::eval::jitter_shimmer_pct(&x[9600..]);
+        let (jo, _) = crate::eval::jitter_shimmer_pct(&y[9600..]);
+        assert!(jo < 0.4 * ji, "jitter in {ji} % out {jo} %");
     }
 
     #[test]
