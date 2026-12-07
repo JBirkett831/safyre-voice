@@ -57,7 +57,7 @@ impl Gate {
 struct Breath {
     noise: Noise,
     hp: Biquad,
-    lp: Biquad,
+    lp: [Biquad; 2],
     env: Envelope,
     amount: f32,
 }
@@ -69,7 +69,9 @@ impl Breath {
             return voice;
         }
         let e = self.env.process(voice);
-        let n = self.lp.process(self.hp.process(self.noise.sample()));
+        let n = self.hp.process(self.noise.sample());
+        let n = self.lp[0].process(n);
+        let n = self.lp[1].process(n);
         voice + self.amount * 0.6 * e * n
     }
 }
@@ -106,8 +108,11 @@ struct Limiter {
     rel: f32,
 }
 
-const LIMIT: f32 = 0.8;
-const CEILING: f32 = 0.98;
+/// Gain reduction starts here (instant attack, no lookahead => no latency).
+const LIMIT: f32 = 0.85;
+/// Soft clip knee for whatever still gets above the threshold.
+const KNEE: f32 = 0.92;
+const CEILING: f32 = 0.99;
 
 impl Limiter {
     #[inline]
@@ -121,11 +126,11 @@ impl Limiter {
         }
         let y = x * self.gain;
         let a = y.abs();
-        if a <= LIMIT {
+        if a <= KNEE {
             y
         } else {
-            let k = CEILING - LIMIT;
-            y.signum() * (LIMIT + k * ((a - LIMIT) / k).tanh())
+            let k = CEILING - KNEE;
+            y.signum() * (KNEE + k * ((a - KNEE) / k).tanh())
         }
     }
 }
@@ -176,7 +181,10 @@ impl Voice {
             breath: Breath {
                 noise: Noise::new(0x5afe),
                 hp: Biquad::highpass(sr, 1500.0, 0.707),
-                lp: Biquad::lowpass(sr, 7000.0, 0.707),
+                lp: [
+                    Biquad::lowpass(sr, 7000.0, 0.54),
+                    Biquad::lowpass(sr, 7000.0, 1.31),
+                ],
                 env: Envelope::new(sr, 0.0005, 0.004),
                 amount: 0.0,
             },
@@ -187,7 +195,7 @@ impl Voice {
                 amount: 0.0,
             },
             limiter: Limiter {
-                env: Envelope::new(sr, 0.0005, 0.1),
+                env: Envelope::new(sr, 0.0, 0.1),
                 gain: 1.0,
                 rel: coef(sr, 0.1),
             },
