@@ -49,6 +49,32 @@ struct App {
     f0_out: f32,
     meter_in: f32,
     meter_out: f32,
+    health: Health,
+}
+
+/// Watches the running engine: stream errors or a capture stream that has
+/// stopped cycling (PipeWire restarted, device gone) lead to a restart with
+/// growing back-off, and the user is told what happened.
+struct Health {
+    cycles: u64,
+    last_progress: Instant,
+    restart_at: Option<Instant>,
+    backoff: Duration,
+}
+
+const STALL: Duration = Duration::from_secs(2);
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+impl Health {
+    fn new() -> Self {
+        Health {
+            cycles: 0,
+            last_progress: Instant::now(),
+            restart_at: None,
+            backoff: BACKOFF_MIN,
+        }
+    }
 }
 
 fn style(ctx: &egui::Context) {
@@ -114,6 +140,7 @@ impl App {
             f0_out: 0.0,
             meter_in: 0.0,
             meter_out: 0.0,
+            health: Health::new(),
         };
         app.start();
         app
@@ -121,12 +148,59 @@ impl App {
 
     fn start(&mut self) {
         self.engine = None;
+        self.health.cycles = 0;
+        self.health.last_progress = Instant::now();
+        self.health.restart_at = None;
         match Engine::start(&self.params) {
             Ok(e) => {
                 self.engine = Some(e);
                 self.error = None;
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Stop the engine, show why, and schedule a restart.
+    fn fail(&mut self, why: String) {
+        self.engine = None;
+        let wait = self.health.backoff;
+        self.error = Some(format!("{why} — retrying in {} s", wait.as_secs()));
+        self.health.restart_at = Some(Instant::now() + wait);
+        self.health.backoff = (wait * 2).min(BACKOFF_MAX);
+    }
+
+    fn check_health(&mut self) {
+        if let Some(t) = self.health.restart_at {
+            if Instant::now() >= t {
+                self.start();
+            }
+            return;
+        }
+        let Some(e) = &self.engine else { return };
+        let s = &e.shared;
+        let err = s.last_error.lock().map(|m| m.clone()).unwrap_or_default();
+        let broken = [&s.capture_state, &s.source_state, &s.monitor_state]
+            .iter()
+            .any(|st| st.load(Relaxed) == crate::pw::ffi::PW_STREAM_STATE_ERROR);
+        let cycles = s.capture_cycles.load(Relaxed);
+        let now = Instant::now();
+        if cycles != self.health.cycles {
+            self.health.cycles = cycles;
+            self.health.last_progress = now;
+            // running smoothly for a while: forget earlier failures
+            if cycles > 48000 / 128 * 10 {
+                self.health.backoff = BACKOFF_MIN;
+            }
+        }
+        if broken || !err.is_empty() {
+            let why = if err.is_empty() {
+                "Audio stream error".to_string()
+            } else {
+                format!("Audio error: {err}")
+            };
+            self.fail(why);
+        } else if now - self.health.last_progress > STALL {
+            self.fail("No sound from the microphone".into());
         }
     }
 
@@ -135,7 +209,7 @@ impl App {
         if let Some(e) = &mut self.engine
             && let Err(err) = e.update(&self.params)
         {
-            self.error = Some(err);
+            self.fail(err);
         }
     }
 
@@ -290,6 +364,7 @@ fn section(ui: &mut egui::Ui, title: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_health();
         self.poll_meters();
         self.save_if_due(false);
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -333,6 +408,7 @@ impl App {
             self.changed();
         }
         let status = match (&self.engine, self.params.enabled) {
+            (None, _) if self.health.restart_at.is_some() => "Reconnecting…",
             (None, _) => "Not running",
             (Some(_), true) => "Your voice is live",
             (Some(_), false) => "Bypass — your own voice",
@@ -487,6 +563,7 @@ impl App {
         if let Some(err) = self.error.clone() {
             ui.label(RichText::new(err).small().color(BRIGHT));
             if ui.button("Try again").clicked() {
+                self.health.backoff = BACKOFF_MIN;
                 self.start();
             }
         } else if let Some(e) = &self.engine {
