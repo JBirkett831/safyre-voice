@@ -198,7 +198,7 @@ pub fn load_checked() -> (Params, Option<String>) {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return (Params::default(), None);
     };
-    match serde_json::from_str::<Params>(&text) {
+    match parse(&text) {
         Ok(p) => (p.sanitized(), None),
         Err(e) => {
             let bad = path.with_extension("json.bad");
@@ -214,6 +214,20 @@ pub fn load_checked() -> (Params, Option<String>) {
             (Params::default(), Some(note))
         }
     }
+}
+
+/// Parse a settings file. Files from before the spectral formant warp
+/// (no `formant_spectral`) kept the grain length tuned for the resampling
+/// path (0.75 periods); they move to the spectral path with its own tuned
+/// length, so an unchanged preset stays that preset.
+fn parse(text: &str) -> serde_json::Result<Params> {
+    let v: serde_json::Value = serde_json::from_str(text)?;
+    let old = v.is_object() && v.get("formant_spectral").is_none();
+    let mut p: Params = serde_json::from_value(v)?;
+    if old && (p.grain_periods - 0.75).abs() < 1e-6 {
+        p.grain_periods = preset("Natural").unwrap().grain_periods;
+    }
+    Ok(p)
 }
 
 /// Held for the life of a process that runs the engine, so a second copy
@@ -297,6 +311,23 @@ mod tests {
         .sanitized();
         assert_eq!(wild.formant, 1.15);
         assert_eq!(wild.quantum, 128);
+    }
+
+    #[test]
+    fn settings_from_before_the_spectral_warp_migrate() {
+        let mut old = serde_json::to_value(preset("Natural").unwrap()).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("formant_spectral");
+        o.insert("grain_periods".into(), 0.75.into());
+        let p = parse(&old.to_string()).unwrap();
+        assert_eq!(p, preset("Natural").unwrap());
+        // an explicit choice in a current file is kept
+        let q = Params {
+            formant_spectral: false,
+            grain_periods: 0.75,
+            ..Params::default()
+        };
+        assert_eq!(parse(&serde_json::to_string(&q).unwrap()).unwrap(), q);
     }
 
     #[test]
