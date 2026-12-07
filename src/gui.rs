@@ -209,6 +209,15 @@ impl App {
 
     fn changed(&mut self) {
         self.changed_at = Some(Instant::now());
+        // the quantum is baked into the streams: restart to apply it
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.quantum() != self.params.quantum)
+        {
+            self.start();
+            return;
+        }
         if let Some(e) = &mut self.engine
             && let Err(err) = e.update(&self.params)
         {

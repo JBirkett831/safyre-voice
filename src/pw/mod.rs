@@ -370,6 +370,8 @@ pub struct Engine {
     parked_capture: Option<Box<CapCtx>>,
     parked_monitor: Option<Box<OutCtx>>,
     common: String,
+    /// Requested graph quantum (part of every stream's properties).
+    quantum: u32,
     input: Option<String>,
     monitor_target: Option<String>,
 }
@@ -429,6 +431,7 @@ impl Engine {
                 is_source: false,
             })),
             common,
+            quantum: p.quantum,
             input: p.input_device.clone(),
             monitor_target: p.monitor_device.clone(),
         };
@@ -615,6 +618,12 @@ impl Engine {
         }
         self.unlock();
         r
+    }
+
+    /// The quantum the streams were created with; a different
+    /// `Params::quantum` needs a new engine.
+    pub fn quantum(&self) -> u32 {
+        self.quantum
     }
 
     pub fn source_node_id(&self) -> Option<u32> {
