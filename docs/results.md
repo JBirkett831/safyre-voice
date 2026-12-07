@@ -16,7 +16,8 @@ test source and in the recording (median of 8–9 events).
 
 Voiced column: 82a3c78 → 0e074af (0.75-period grains, grain crossfade) →
 2d7b492 (triggered virtual mic, see "Round 3" below) → now (spectral
-formant warp with 0.6-period grains, "Round 4"; two runs each). Bypass and unvoiced:
+formant warp with 0.6-period grains, "Round 4"; two runs each; round 5
+re-measured 11.6–12.0 ms at 128 and 11.9–12.4 ms at 64, unchanged). Bypass and unvoiced:
 0e074af → now. The test source is a virtual node inside the graph, so
 these numbers exclude the capture device's own period (≈ one quantum with
 a real microphone): with it, 64 / 128 / 256 come to about 13.5 / 14.7 /
@@ -423,3 +424,130 @@ non-finite input is zeroed, non-finite output resets the DSP state.
   all quality numbers are objective proxies on CMU ARCTIC.
 * The Calm preset row was checked in an offscreen meniscus drop
   (screenshot), not clicked.
+
+## Round 5 (2026-12-07): review fixes, F2/F3 attribution, HNR/jitter attribution, grains 0.55 T
+
+Same corpus and `--eval` (Natural preset). "Before" is c701298 (end of
+round 4).
+
+### Before / after (Natural preset)
+
+| | F0 Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | HNR dB | jitter % | shimmer % | SHR dB | doubling % | female % F0+MFCC / MFCC (frames) | ticks/s | onset ms | failed onsets % |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 115 | 4.0 | 91.3 | 378 | 1825 | 2906 | 12.4 | 2.03 | 8.3 | -12.4 | 3.0 | 14 / 28 | 1.71 | – | – |
+| real female | 185 | 2.5 | 5.0 | 554 | 2005 | 3168 | 18.2 | 1.42 | 5.0 | -31.1 | 0.6 | 90 / 81 | 0.93 | – | – |
+| converted, c701298 | 190 | 3.1 | 4.6 | 535 | 2106 | 3266 | 13.6 | 1.55 | 6.1 | -26.4 | 1.2 | 87 / 76 | 0.69 | 21.3 | 1.3 |
+| **converted, now** | 190 | 3.1 | 4.6 | 536 | 2104 | 3262 | 13.6 | 1.56 | 6.2 | -26.3 | 1.2 | 87 / 76 | 0.66 | 21.3 | 1.7 |
+| now, breath 0 (for the formant comparison) | 190 | 3.1 | 4.5 | 546 | 2002 | 3181 | 13.7 | 1.56 | 6.2 | -26.4 | 1.2 | 82 / 72 | 0.72 | – | – |
+| now, Calm (melody 0) | 191 | 2.8 | 4.2 | 538 | 2111 | 3267 | 13.8 | 1.47 | 6.2 | -26.8 | 1.1 | 88 / 76 | 0.68 | 21.3 | 1.7 |
+| now + "Tune to my voice" (27 held-out sentences per speaker) | 192 | 3.2 | 4.5 | 549 | 2144 | 3317 | 13.7 | 1.54 | 6.1 | -26.6 | 1.2 | 89 / 77 | 0.65 | 21.3 | 1.8 |
+| same 27 sentences without tuning | 190 | 3.1 | 4.5 | 532 | 2098 | 3261 | 13.7 | 1.56 | 6.1 | -26.4 | 1.2 | 87 / 75 | 0.62 | – | – |
+
+Only the review fixes changed the code's output (the onset-range fix;
+the f64 positions only matter after 5.8 min, which the corpus files
+never reach). Utterance-level female stays 100 % / 99 %. Simulated room
+30 dB SNR / 0.3 s / −45 dBFS: female 89/81 % (real female in the same
+room 92/83 %), F0<140 3.1 %, dropouts 1.68 %, onset 24.0 ms.
+
+Latency (`--measure-latency`, this code): quantum 128 voiced level step
+12.0 / 11.7 / 11.6 ms (three runs), vowel onsets 10.5–10.6 ms, unvoiced
+8.9 ms, bypass 0.1–0.2 ms; quantum 64 voiced 11.9 / 12.4 ms, onsets
+11.1–11.2 ms, unvoiced 10.2–10.3 ms. No underruns, no dropped samples,
+ring fill 0; default devices unchanged, no test nodes left. Unchanged
+from round 4 (11.9–12.0 / 12.1–12.4 ms). `--bench`: real-time factor
+0.029, worst 128-frame block 0.24 ms of 2.67 ms.
+
+### Review fixes (round 4 code review)
+
+* Absolute sample positions were compared in f32 in the grain
+  completeness, stale-mark and unvoiced-centre code: past 2^24 samples
+  (5.8 min) incomplete grains got through (reviewer: 1.4 samples of
+  overread at 5.8 min, 47–90 at 6.2 h, i.e. stale ring audio). Now f64;
+  a test starting the shifter at 2^31 samples read 134 samples ahead
+  before the fix, none after. The rest of the DSP keeps only relative
+  positions in f32.
+* Narrowed onset YIN range: a voice just below the range (73 Hz with a
+  110 Hz reference) read 81 Hz on its first frame. A dip in the last
+  10 % of a narrowed range now waits for the full search (test). Eval:
+  onset delay 21.3 ms unchanged, onsets not shifted within 40 frames
+  1.3 → 1.7 %, ticks 0.69 → 0.66 /s, jitter 1.55 → 1.56 %.
+* Settings from before round 4 (no `formant_spectral`) loaded the
+  spectral path with the resampling path's 0.75-period grains; such
+  files (and round 4's 0.6 default) now move to the current grain length,
+  so an unchanged preset stays that preset (test).
+* "Tune to my voice": a tap overflow has its own message; the button
+  reads "Analysing…" during the analysis and a press says "Still
+  analysing…" (not clicked by a person).
+* Docs: the gate closes once the level has not reached the threshold for
+  1 s.
+
+### Where the F2/F3 overshoot comes from
+
+The round 4 spectral warp read F2/F3 at 2106/3266 Hz vs the real female
+2005/3168. Changing the warp's frequency mapping does not move them the
+right way; switching the breath noise off does:
+
+| change (each on the full eval) | F1 | F2 | F3 | HNR | jitter | female % frames F0+MFCC / MFCC (utts) | kept |
+|---|--:|--:|--:|--:|--:|--:|---|
+| now, with the onset fix (reference) | 536 | 2104 | 3262 | 13.6 | 1.56 | 87 / 76 (100 / 99) | |
+| ratio above 3 kHz α·0.96 / α·0.93 (less upper lift) | 527 / 521 | 2113 / 2130 | 3297 / 3343 | 13.7 | 1.54 / 1.55 | 86 / 73, 84 / 70 | no (wrong way) |
+| ratio above 3 kHz α·1.03 | 540 | 2116 | 3280 | 13.5 | 1.55 | 88 / 77 | no |
+| F1 lift gone by 1.5 kHz (was 3 kHz); same with α·0.96 above | 523 / 509 | 2099 / 2150 | 3244 / 3310 | 13.6 / 13.7 | 1.55 | 86 / 74, 84 / 70 | no |
+| F1 lift full to 800 Hz, gone at 1.6 kHz / 900 → 1300 Hz | 531 / 528 | 2091 / 2114 | 3247 / 3257 | 13.6 | 1.55 | 87 / 75, 86 / 74 | no |
+| α 1.12 with F1 lift 1.20 | 543 | 2119 | 3299 | 13.5 | 1.57 | 87 / 74 | no |
+| **breath 0** | **546** | **2002** | **3181** | 13.7 | 1.56 | 82 / 72 (99 / 84) | no (see below) |
+| breath 0.08 (default 0.15) | 541 | 2056 | 3237 | 13.6 | 1.56 | 85 / 73 (99 / 95) | no |
+| breath high-pass 3 kHz (was 1.5 kHz), amount 0.15 / 0.25 | 536 / 531 | 2080 / 2133 | 3281 / 3319 | 13.6 / 13.5 | 1.57 | 86 / 73, 88 / 76 | no |
+| brightness 0 dB (default +3) | 533 | 2096 | 3271 | 13.8 | 1.55 | 87 / 75 | no (no clear win, as in round 2) |
+
+Without breath noise the converted F1/F2/F3 are within 1.5 %/0.2 %/0.4 %
+of the real female: the warp itself puts the formants where they belong,
+and the "overshoot" is the 1.5–7 kHz aspiration noise pulling the LPC
+poles up (a measurement effect of added noise, not shifted resonances).
+Breath stays at 0.15: without it the classifier's female rate drops
+87 → 82 % of frames and 99 → 84 % of utterances (MFCC only), and a
+breathy component is part of what makes the voice read as female.
+
+### HNR and jitter attribution (spectral warp code, onset fix)
+
+| setting | HNR dB | jitter % | F1 |
+|---|--:|--:|--:|
+| input (real male) | 12.4 | 2.03 | 378 |
+| pitch only (formant 1, no F1 lift; no warp, no FFT) | 14.1 | 1.49 | 382 |
+| pitch only, breath 0, melody 0, flat colour | 15.5 | 1.48 | 343 |
+| Natural, breath 0 | 13.7 | 1.56 | 546 |
+| Natural | 13.6 | 1.56 | 536 |
+
+The formant warp costs 0.5 dB HNR and +0.07 pp jitter; breath, melody
+and the colour shelves together 1.4 dB (breath alone 0.1 dB). The
+analysis/resynthesis reaches 15.5 dB on these male recordings (input
+12.4 dB), so most of the remaining gap to the test females' 18.2 dB is
+the speakers (the four training females read at 14.4 dB). Attempts on
+the warp's share:
+
+| change | result | kept |
+|---|---|---|
+| sub-sample analysis marks (parabolic NCC peak, offset carried along the chain, grains read at the fractional mark) | jitter 1.56 → 1.53 %, HNR 13.6 → 13.5, female 87 / 75 % | no (within run noise, HNR lower) |
+| warped-grain fade from 0.6 T / 0.9 T of the half-width (default 0.8) | jitter 1.53 / 1.58 %, HNR 13.6 / 13.5, female 85 / 73 vs 88 / 77 %, F0<140 5.2 / 4.8 % | no (trades jitter against female %) |
+| grains 0.55 T (was 0.6 T; for ~+10 st the grain is widened to the hop, ≈0.55 T, anyway) | HNR 13.6 → 13.5, jitter 1.56 → 1.53 %, female 87 / 76 → 88 / 76 %, ticks 0.66 → 0.70 /s; live vowel onsets 10.6 / 10.5 → 9.9 / 9.9 ms at quantum 128, level step 12.0 / 11.7 → 11.7 / 11.9 ms (spread); eval onset Natural 21.3 → 21.3 ms but Calm 21.3 → 24.0 ms (one metric step) | no (committed, then reverted: not a clear win) |
+
+### Latency
+
+No safe cut found this round. The one candidate, 0.55-period grains,
+saved ~0.6 ms on live vowel onsets but not measurably on the voiced
+level step and cost one eval onset step on Calm, so it was reverted.
+The voiced path's remaining algorithmic delay is `h_o + h_a + 0.5·T`
+(grain half-widths plus the crossfade delay); round 4 measured that
+shortening either (crossfade 0.25 / 0.35 T) costs HNR and jitter.
+
+### Not done / not verified
+
+* A real microphone, a real room and a person listening: still untested.
+* The breath/F2-F3 finding is an LPC measurement effect on CMU ARCTIC;
+  whether 0.15 breath sounds better than less is a listening question.
+* The window changes ("Analysing…", overflow message) were built and
+  unit-tested only, not clicked.
+* The settings migration was tested on synthetic JSON, not on the
+  owner's real settings file.
+* `--measure-latency` at quantum 256 was not re-run (no DSP change).
+

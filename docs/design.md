@@ -32,6 +32,9 @@ second YIN runs on just the newest 5.3 ms + longest lag (~20 ms instead of
 Once the speaker's reference F0 has seen 0.5 s of voicing, that onset
 YIN only searches down to 6 semitones below it (110 Hz speaker: 78 Hz,
 window 18 ms; higher voices gain more): onsets another ~3 ms sooner.
+A dip in the last 10 % of that narrowed range is not trusted (a voice
+just below it reads short, e.g. 73 Hz as 81 Hz); that frame waits for
+the full search.
 
 ### Shifter (TD-PSOLA with formant warp)
 * **Analysis marks**: once voiced, the first mark is put on the largest
@@ -66,7 +69,11 @@ window 18 ms; higher voices gain more): onsets another ~3 ms sooner.
   noisy and would add jitter). The grain keeps its length and harmonic
   fine structure; compared with resampling it by α (the round 1–3
   method, still available) this measured HNR +0.4 dB, female +2 %, and
-  allows shorter grains (−0.2 T latency), at +0.13 pp jitter. The grain
+  allows shorter grains (−0.2 T latency), at +0.13 pp jitter. Its
+  F2/F3 read ~5 %/3 % above the real test females on LPC, but that is the
+  breath noise pulling the LPC poles: with breath 0 F1/F2/F3 are within
+  1.5 % of them (round 5); changing the warp's frequency map instead
+  made F2/F3 read higher, not lower. The grain
   is already complete, so the warp adds no latency (≈1.2 % of a core).
   With `formant_spectral = false` the grain is resampled by α while being
   overlap-added and the warp only adds the F1 lift (±12 dB).
