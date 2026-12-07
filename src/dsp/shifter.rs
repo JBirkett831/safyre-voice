@@ -44,6 +44,14 @@ const ONSET_LEARN_S: f32 = 0.5;
 const ONSET_RANGE: f32 = 0.707;
 /// Largest envelope correction per bin (natural log of amplitude, ±12 dB).
 const WARP_MAX_LN: f32 = 1.4;
+/// Same when the warp does the whole formant shift (±20 dB: ±12 dB left
+/// F1 15 % low and F2/F3 5 % high on CMU ARCTIC).
+const SPECTRAL_MAX_LN: f32 = 2.3;
+/// Spectral mode: weight of the previous grain's log gain per bin. The
+/// per-grain envelope estimate is noisy; with the whole shift in it that
+/// noise shows up as cycle-to-cycle variation (jitter 1.62 % unsmoothed,
+/// 1.55 % at 0.5, 1.56 % at 0.7).
+const SPECTRAL_GAIN_SMOOTH: f32 = 0.5;
 
 /// Frequency-dependent formant warp of one grain: its cepstrally smoothed
 /// spectral envelope E is replaced by E(w⁻¹(α·f)), so that after the grain
@@ -57,8 +65,10 @@ struct Warp {
     cim: Vec<f32>,
     /// Source (fractional) bin for every output bin 0..=WN/2.
     src_bin: Vec<f32>,
-    /// (alpha, boost) the table was built for.
-    key: (f32, f32),
+    /// (alpha, boost, resample) the table was built for.
+    key: (f32, f32, bool),
+    /// Log gain per bin of the previous grain (spectral mode smoothing).
+    prev_gain: Vec<f32>,
 }
 
 impl Warp {
@@ -70,15 +80,19 @@ impl Warp {
             cre: vec![0.0; WN],
             cim: vec![0.0; WN],
             src_bin: vec![0.0; WN / 2 + 1],
-            key: (0.0, 0.0),
+            key: (0.0, 0.0, false),
+            prev_gain: vec![0.0; WN / 2 + 1],
         }
     }
 
-    fn build(&mut self, sr: f32, alpha: f32, boost: f32) {
-        if self.key == (alpha, boost) {
+    /// `resample`: the grain is resampled by α afterwards, so the table
+    /// maps output frequency α·f; otherwise the warp does the whole shift.
+    fn build(&mut self, sr: f32, alpha: f32, boost: f32, resample: bool) {
+        if self.key == (alpha, boost, resample) {
             return;
         }
-        self.key = (alpha, boost);
+        self.key = (alpha, boost, resample);
+        let scale = if resample { alpha } else { 1.0 };
         let r_lo = alpha * boost;
         let r_hi = alpha;
         // r(f) = r_lo (f/LO)^-c between LO and HI  =>  w(f) = K f^(1-c)
@@ -86,7 +100,7 @@ impl Warp {
         let k = r_lo * WARP_LO.powf(c);
         let (w_lo, w_hi) = (r_lo * WARP_LO, r_hi * WARP_HI);
         for (b, src) in self.src_bin.iter_mut().enumerate() {
-            let target = alpha * b as f32 * sr / WN as f32;
+            let target = scale * b as f32 * sr / WN as f32;
             let f = if target <= w_lo {
                 target / r_lo
             } else if target >= w_hi {
@@ -100,7 +114,14 @@ impl Warp {
 
     /// Window the input around `centre` (half-width `h_a`), warp its
     /// envelope, and leave the result centred at WN/2 in `re`.
-    fn grain(&mut self, inp: &[f32], centres: (i64, i64, f32), h_a: f32, period: f32) {
+    fn grain(
+        &mut self,
+        inp: &[f32],
+        centres: (i64, i64, f32),
+        h_a: f32,
+        period: f32,
+        continuing: bool,
+    ) {
         let (c1, c2, mix) = centres;
         let hn = h_a.floor() as i64;
         self.re.fill(0.0);
@@ -155,7 +176,17 @@ impl Warp {
             } else {
                 self.cre[WN / 2]
             };
-            let g = (src - self.cre[b]).clamp(-WARP_MAX_LN, WARP_MAX_LN).exp();
+            let (max_ln, smooth) = if self.key.2 {
+                (WARP_MAX_LN, 0.0)
+            } else {
+                (SPECTRAL_MAX_LN, SPECTRAL_GAIN_SMOOTH)
+            };
+            let mut lg = (src - self.cre[b]).clamp(-max_ln, max_ln);
+            if continuing && smooth > 0.0 {
+                lg = self.prev_gain[b] + (1.0 - smooth) * (lg - self.prev_gain[b]);
+            }
+            self.prev_gain[b] = lg;
+            let g = lg.exp();
             self.re[b] *= g;
             self.im[b] *= g;
             if b > 0 && b < WN / 2 {
@@ -216,6 +247,9 @@ pub struct Shifter {
     coast: u32,
     /// Formant ratio (1.0 = unchanged, 1.15 = formants 15 % higher).
     pub alpha: f32,
+    /// Formant shift by the per-grain envelope warp alone (grains keep
+    /// their length and fine structure) instead of resampling the grain.
+    pub spectral: bool,
     /// Extra formant ratio below ~600 Hz (F1 region) on top of `alpha`,
     /// fading out towards 3 kHz. 1.0 = uniform warp (no FFT work).
     pub low_boost: f32,
@@ -269,6 +303,7 @@ impl Shifter {
             coast: 0,
             alpha: 1.0,
             low_boost: 1.0,
+            spectral: false,
             warp: Warp::new(),
             grain_periods: 0.75,
             grain_mix: 0.5,
@@ -452,8 +487,14 @@ impl Shifter {
         ab / (aa * bb).sqrt().max(1e-12)
     }
 
+    /// Time compression of voiced grains: α when the formant shift is done
+    /// by resampling, 1 when the envelope warp does all of it.
+    fn voiced_ratio(&self) -> f32 {
+        if self.spectral { 1.0 } else { self.alpha }
+    }
+
     fn voiced_dims(&self, period: f32, beta: f32) -> (f32, f32, f32) {
-        let alpha = self.alpha;
+        let alpha = self.voiced_ratio();
         let hop = period / beta;
         let mut h_a = period * self.grain_periods;
         let mut h_o = h_a / alpha;
@@ -466,7 +507,9 @@ impl Shifter {
 
     /// Voiced grains of this half-width go through the envelope warp.
     fn warps(&self, h_a: f32) -> bool {
-        (self.low_boost - 1.0).abs() > 1e-3 && h_a < (WN / 2 - TAPS) as f32
+        let shift = (self.low_boost - 1.0).abs() > 1e-3
+            || (self.spectral && (self.alpha - 1.0).abs() > 1e-3);
+        shift && h_a < (WN / 2 - TAPS) as f32
     }
 
     fn plan_grain(&self) -> Grain {
@@ -501,7 +544,7 @@ impl Shifter {
             }
             // keep constant overlap with the smoothed hop
             let (h_a, h_o) = if h_o < hop {
-                (hop * self.alpha, hop)
+                (hop * self.voiced_ratio(), hop)
             } else {
                 (h_a, h_o)
             };
@@ -516,7 +559,7 @@ impl Shifter {
                 mix,
                 h_a,
                 h_o,
-                gain: (self.alpha / beta).sqrt(),
+                gain: (self.voiced_ratio() / beta).sqrt(),
                 hop,
                 voiced: true,
                 f0_in: f0,
@@ -618,12 +661,14 @@ impl Shifter {
             self.max_reach = self.max_reach.max(reach - (self.n_in - 1) as f64);
         }
         if warped {
-            self.warp.build(self.sr, self.alpha, self.low_boost);
+            self.warp
+                .build(self.sr, self.alpha, self.low_boost, !self.spectral);
             self.warp.grain(
                 &self.inp,
                 (g.centre as i64, g.centre2 as i64, g.mix),
                 g.h_a,
                 g.period,
+                self.out_period > 0.0,
             );
             let mid = (WN / 2) as f64;
             for j in j0..=j1 {
@@ -867,6 +912,26 @@ mod tests {
         let b = analysis::formants(SR, &y).unwrap();
         assert!((b.f1 / r.f1 - 1.0).abs() < 0.06, "F1 {r:?} {b:?}");
         assert!((b.f2 / r.f2 - 1.0).abs() < 0.05, "F2 {r:?} {b:?}");
+    }
+
+    #[test]
+    fn spectral_warp_moves_formants_by_alpha_and_keeps_level() {
+        let x = synth::vowel(SR, 110.0, &synth::MALE_AE, 1.2, 0.0);
+        for st in [0.0, 7.0] {
+            let mut s = shifter(st, 1.15);
+            s.spectral = true;
+            s.grain_periods = 0.6;
+            let y = run(&mut s, &x, 128);
+            let reference =
+                synth::vowel(SR, 110.0 * 2f32.powf(st / 12.0), &synth::MALE_AE, 1.2, 0.0);
+            let a = analysis::formants(SR, &reference).unwrap();
+            let b = analysis::formants(SR, &y).unwrap();
+            assert!((b.f1 / a.f1 - 1.15).abs() < 0.06, "{st}: F1 {a:?} {b:?}");
+            assert!((b.f2 / a.f2 - 1.15).abs() < 0.05, "{st}: F2 {a:?} {b:?}");
+            assert!(analysis::click_count(SR, &y, 14000.0) == 0);
+            let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
+            assert!(dl.abs() < 2.0, "{st}: level change {dl} dB");
+        }
     }
 
     #[test]

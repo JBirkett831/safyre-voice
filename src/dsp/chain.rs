@@ -256,6 +256,7 @@ impl Voice {
         let s = &mut self.shifter;
         s.alpha = p.formant;
         s.low_boost = p.low_boost;
+        s.spectral = p.formant_spectral;
         s.grain_periods = p.grain_periods;
         s.grain_mix = p.grain_mix;
         s.intonation.mode = p.pitch_mode;
@@ -552,7 +553,7 @@ mod latency_tests {
             let a = &x[k * 24000..(k + 1) * 24000];
             let b = &y[k * 24000..(k + 1) * 24000];
             let d = analysis::onset_delay(a, b, 0.08).unwrap() as f32 / SR * 1000.0;
-            assert!((10.0..23.0).contains(&d), "cycle {k}: {d} ms");
+            assert!((7.0..23.0).contains(&d), "cycle {k}: {d} ms");
         }
     }
 }

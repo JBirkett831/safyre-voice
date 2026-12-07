@@ -18,6 +18,9 @@ pub struct Params {
     pub formant: f32,
     /// Extra formant lift in the F1 region (×, on top of `formant`).
     pub low_boost: f32,
+    /// Formant shift by spectral envelope warp instead of grain resampling
+    /// (expert setting).
+    pub formant_spectral: bool,
     /// Analysis grain half-width in periods (expert setting).
     pub grain_periods: f32,
     /// Grain crossfade delay in periods, 0 = newest grain (expert setting).
@@ -63,7 +66,8 @@ pub fn preset(name: &str) -> Option<Params> {
         target_hz: 200.0,
         formant: 1.15,
         low_boost: 1.15,
-        grain_periods: 0.75,
+        formant_spectral: true,
+        grain_periods: 0.6,
         grain_mix: 0.5,
         intonation: 0.1,
         brightness_db: 3.0,
@@ -148,7 +152,7 @@ impl Params {
         self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
         self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
         self.formant = c(self.formant, 0.85, 1.4, 1.15);
-        self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.75);
+        self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.6);
         self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
         self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
         self.intonation = c(self.intonation, 0.0, 1.0, 0.1);
