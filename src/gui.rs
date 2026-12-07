@@ -9,6 +9,9 @@ use crate::pw::{Engine, SOURCE_DESCRIPTION};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Vec2,
 };
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -68,6 +71,36 @@ struct App {
     calib_msg: Option<String>,
     /// Calibration analysis running off the UI thread.
     calib_job: Option<std::thread::JoinHandle<Result<crate::calib::Calibration, String>>>,
+    /// Neural model download running off the UI thread (one at a time).
+    download: Option<Download>,
+    /// Why the last download failed.
+    download_err: Option<String>,
+}
+
+struct Download {
+    name: String,
+    bytes: Arc<AtomicU64>,
+    job: std::thread::JoinHandle<Result<PathBuf, String>>,
+}
+
+/// What the neural part of the window allows right now.
+#[derive(Debug, PartialEq, Eq)]
+struct NeuralUi {
+    /// Presets, voice sliders and *Tune to my voice* are usable.
+    voice_enabled: bool,
+    /// Offer the download button for the chosen model.
+    offer_download: bool,
+}
+
+fn neural_ui(neural: bool, model_present: bool, downloading: bool) -> NeuralUi {
+    NeuralUi {
+        voice_enabled: !neural,
+        offer_download: neural && !model_present && !downloading,
+    }
+}
+
+fn download_progress(bytes: u64) -> String {
+    format!("Downloading… {:.1} / 39 MB", bytes as f64 / 1e6)
 }
 
 /// Length of the "Tune to my voice" recording.
@@ -166,6 +199,8 @@ impl App {
             calib: None,
             calib_msg: None,
             calib_job: None,
+            download: None,
+            download_err: None,
         };
         app.start();
         app
@@ -376,6 +411,46 @@ impl App {
     }
 }
 
+impl App {
+    fn start_download(&mut self) {
+        if self.download.is_some() {
+            return;
+        }
+        let name = self.params.neural_model.clone();
+        let bytes = Arc::new(AtomicU64::new(0));
+        let b = bytes.clone();
+        let n = name.clone();
+        let job = std::thread::spawn(move || {
+            crate::neural::fetch::fetch(&n, &mut |got, _total| b.store(got, Relaxed))
+        });
+        self.download_err = None;
+        self.download = Some(Download { name, bytes, job });
+    }
+
+    fn poll_download(&mut self) {
+        if !self.download.as_ref().is_some_and(|d| d.job.is_finished()) {
+            return;
+        }
+        let d = self.download.take().unwrap();
+        match d
+            .job
+            .join()
+            .unwrap_or_else(|_| Err("the download crashed".into()))
+        {
+            Ok(_) => {
+                // a model switched away from meanwhile loads when chosen
+                if self.params.neural
+                    && self.params.neural_model == d.name
+                    && let Some(e) = &self.engine
+                {
+                    e.reload_neural();
+                }
+            }
+            Err(err) => self.download_err = Some(format!("Download failed: {err}")),
+        }
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         self.save_if_due(true);
@@ -468,6 +543,38 @@ fn slider(
         .changed()
 }
 
+/// Small on/off switch with a label to its right.
+fn switch(ui: &mut egui::Ui, width: f32, on: bool, label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let w = 36.0 + 8.0 + 92.0;
+        ui.add_space(((width - w) / 2.0).max(0.0));
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
+        let hover = resp.hovered();
+        let p = ui.painter();
+        let fill = match (on, hover) {
+            (true, false) => STRONG,
+            (true, true) => Color32::from_gray(45),
+            (false, false) => WIDGET,
+            (false, true) => HOVER,
+        };
+        p.rect_filled(rect, CornerRadius::same(10), fill);
+        let r = rect.height() / 2.0;
+        let x = if on {
+            rect.right() - r
+        } else {
+            rect.left() + r
+        };
+        p.circle_filled(
+            egui::pos2(x, rect.center().y),
+            r - 3.0,
+            if on { ON_STRONG } else { Color32::WHITE },
+        );
+        let l = ui.add(egui::Label::new(label).sense(Sense::click()));
+        resp | l
+    })
+    .inner
+}
+
 fn pill(ui: &mut egui::Ui, selected: bool, text: &str, width: f32) -> egui::Response {
     let t = if selected {
         RichText::new(text).color(ON_STRONG)
@@ -490,6 +597,7 @@ impl eframe::App for App {
         self.check_health();
         self.poll_meters();
         self.poll_calib();
+        self.poll_download();
         self.save_if_due(false);
         ctx.request_repaint_after(Duration::from_millis(50));
         egui::CentralPanel::default()
@@ -543,16 +651,23 @@ impl App {
         };
         ui.label(RichText::new(status).color(DIM));
         ui.add_space(4.0);
-        let pitch = if self.f0_in > 0.0 {
-            format!("{:.0} Hz  →  {:.0} Hz", self.f0_in, self.f0_out)
-        } else {
-            "—  →  —".to_string()
-        };
-        ui.label(
-            RichText::new(pitch)
-                .font(FontId::monospace(17.0))
-                .color(STRONG),
-        );
+        // the neural voice has no pitch target: its pitch is not shown
+        let neural_heard = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.shared.neural.load(Relaxed));
+        if !neural_heard {
+            let pitch = if self.f0_in > 0.0 {
+                format!("{:.0} Hz  →  {:.0} Hz", self.f0_in, self.f0_out)
+            } else {
+                "—  →  —".to_string()
+            };
+            ui.label(
+                RichText::new(pitch)
+                    .font(FontId::monospace(17.0))
+                    .color(STRONG),
+            );
+        }
         ui.add_space(2.0);
         let mw = width * 0.85;
         meter(ui, mw, "in", self.meter_in);
@@ -561,89 +676,110 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, width: f32) {
+        let state = neural_ui(
+            self.params.neural,
+            crate::neural::model_path(&self.params.neural_model).exists(),
+            self.download.is_some(),
+        );
+        self.neural_switch(ui, width, &state);
+
         section(ui, "PRESET");
-        // two centred rows (three + two) so the pills keep their width
-        let pw = ((width - 2.0 * 6.0) / 3.0).min(84.0);
-        for row in PRESETS.chunks(3) {
-            ui.horizontal(|ui| {
-                let n = row.len() as f32;
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_space(((width - (n * pw + (n - 1.0) * 6.0)) / 2.0).max(0.0));
-                for &name in row {
-                    if pill(ui, self.params.preset == name, name, pw).clicked() {
-                        self.params.apply_preset(name);
-                        self.changed();
+        let mut ch = false;
+        ui.add_enabled_ui(state.voice_enabled, |ui| {
+            if !state.voice_enabled {
+                ui.label(
+                    RichText::new("The neural voice sets pitch and formants")
+                        .small()
+                        .color(DIM),
+                );
+            }
+            // two centred rows (three + two) so the pills keep their width
+            let pw = ((width - 2.0 * 6.0) / 3.0).min(84.0);
+            for row in PRESETS.chunks(3) {
+                ui.horizontal(|ui| {
+                    let n = row.len() as f32;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(((width - (n * pw + (n - 1.0) * 6.0)) / 2.0).max(0.0));
+                    for &name in row {
+                        if pill(ui, self.params.preset == name, name, pw).clicked() {
+                            self.params.apply_preset(name);
+                            self.changed();
+                        }
                     }
+                });
+            }
+
+            section(ui, "VOICE");
+            ui.horizontal(|ui| {
+                let w: f32 = 2.0 * 104.0 + 8.0;
+                ui.add_space(((width - w) / 2.0).max(0.0));
+                if pill(
+                    ui,
+                    self.params.pitch_mode == PitchMode::Target,
+                    "Target pitch",
+                    104.0,
+                )
+                .clicked()
+                {
+                    self.params.pitch_mode = PitchMode::Target;
+                    ch = true;
+                }
+                if pill(
+                    ui,
+                    self.params.pitch_mode == PitchMode::Semitones,
+                    "Semitones",
+                    104.0,
+                )
+                .clicked()
+                {
+                    self.params.pitch_mode = PitchMode::Semitones;
+                    ch = true;
                 }
             });
-        }
-
-        section(ui, "VOICE");
-        let mut ch = false;
-        ui.horizontal(|ui| {
-            let w: f32 = 2.0 * 104.0 + 8.0;
-            ui.add_space(((width - w) / 2.0).max(0.0));
+            ui.add_space(2.0);
+            let label = match &self.calib {
+                Some((t0, _)) => format!(
+                    "Listening… read a sentence ({} s)",
+                    CALIB_LEN.saturating_sub(t0.elapsed()).as_secs() + 1
+                ),
+                None if self.calib_job.is_some() => "Analysing…".to_string(),
+                None => "Tune to my voice".to_string(),
+            };
             if pill(
                 ui,
-                self.params.pitch_mode == PitchMode::Target,
-                "Target pitch",
-                104.0,
+                self.calib.is_some(),
+                &label,
+                (2.0 * 104.0 + 8.0f32).max(width * 0.8),
             )
+            .on_hover_text("Speak for a few seconds: sets pitch and formants for your voice")
             .clicked()
             {
-                self.params.pitch_mode = PitchMode::Target;
-                ch = true;
+                self.toggle_calib();
             }
-            if pill(
-                ui,
-                self.params.pitch_mode == PitchMode::Semitones,
-                "Semitones",
-                104.0,
-            )
-            .clicked()
-            {
-                self.params.pitch_mode = PitchMode::Semitones;
-                ch = true;
+            if let Some(m) = &self.calib_msg {
+                ui.label(RichText::new(m).small().color(DIM));
             }
+            let p = &mut self.params;
+            ch |= match p.pitch_mode {
+                PitchMode::Target => {
+                    slider(ui, width, "Pitch", &mut p.target_hz, 150.0..=260.0, |v| {
+                        format!("{v:.0} Hz")
+                    })
+                }
+                PitchMode::Semitones => {
+                    slider(ui, width, "Pitch", &mut p.semitones, 0.0..=14.0, |v| {
+                        format!("+{v:.1} st")
+                    })
+                }
+            };
+            ch |= slider(ui, width, "Formants", &mut p.formant, 1.0..=1.3, |v| {
+                format!("+{:.0} %", (v - 1.0) * 100.0)
+            });
+            ch |= slider(ui, width, "Melody", &mut p.intonation, 0.0..=0.6, |v| {
+                format!("+{:.0} %", v * 100.0)
+            });
         });
-        ui.add_space(2.0);
-        let label = match &self.calib {
-            Some((t0, _)) => format!(
-                "Listening… read a sentence ({} s)",
-                CALIB_LEN.saturating_sub(t0.elapsed()).as_secs() + 1
-            ),
-            None if self.calib_job.is_some() => "Analysing…".to_string(),
-            None => "Tune to my voice".to_string(),
-        };
-        if pill(
-            ui,
-            self.calib.is_some(),
-            &label,
-            (2.0 * 104.0 + 8.0f32).max(width * 0.8),
-        )
-        .on_hover_text("Speak for a few seconds: sets pitch and formants for your voice")
-        .clicked()
-        {
-            self.toggle_calib();
-        }
-        if let Some(m) = &self.calib_msg {
-            ui.label(RichText::new(m).small().color(DIM));
-        }
         let p = &mut self.params;
-        ch |= match p.pitch_mode {
-            PitchMode::Target => slider(ui, width, "Pitch", &mut p.target_hz, 150.0..=260.0, |v| {
-                format!("{v:.0} Hz")
-            }),
-            PitchMode::Semitones => slider(ui, width, "Pitch", &mut p.semitones, 0.0..=14.0, |v| {
-                format!("+{v:.1} st")
-            }),
-        };
-        ch |= slider(ui, width, "Formants", &mut p.formant, 1.0..=1.3, |v| {
-            format!("+{:.0} %", (v - 1.0) * 100.0)
-        });
-        ch |= slider(ui, width, "Melody", &mut p.intonation, 0.0..=0.6, |v| {
-            format!("+{:.0} %", v * 100.0)
-        });
         ch |= slider(ui, width, "Breath", &mut p.breath, 0.0..=1.0, |v| {
             format!("{:.0} %", v * 100.0)
         });
@@ -670,14 +806,18 @@ impl App {
         }
         if self.advanced {
             let p = &mut self.params;
-            ch |= slider(
-                ui,
-                width,
-                "Low formants",
-                &mut p.low_boost,
-                1.0..=1.3,
-                |v| format!("+{:.0} %", (v - 1.0) * 100.0),
-            );
+            ch |= ui
+                .add_enabled_ui(state.voice_enabled, |ui| {
+                    slider(
+                        ui,
+                        width,
+                        "Low formants",
+                        &mut p.low_boost,
+                        1.0..=1.3,
+                        |v| format!("+{:.0} %", (v - 1.0) * 100.0),
+                    )
+                })
+                .inner;
             ch |= slider(ui, width, "Chest", &mut p.body_db, -10.0..=3.0, |v| {
                 format!("{v:+.1} dB")
             });
@@ -701,6 +841,7 @@ impl App {
             ch |= slider(ui, width, "Output", &mut p.output_db, -12.0..=12.0, |v| {
                 format!("{v:+.1} dB")
             });
+            self.model_choice(ui, width);
         }
         if ch {
             self.params.preset = "Custom".into();
@@ -719,6 +860,72 @@ impl App {
             .color(DIM),
         );
         ui.add_space(8.0);
+    }
+
+    /// The Neural voice switch with its download offer / progress /
+    /// error lines.
+    fn neural_switch(&mut self, ui: &mut egui::Ui, width: f32, state: &NeuralUi) {
+        ui.add_space(4.0);
+        if switch(ui, width, self.params.neural, "Neural voice").clicked() {
+            self.params.neural = !self.params.neural;
+            self.changed();
+        }
+        if !self.params.neural {
+            return;
+        }
+        if let Some(d) = &self.download {
+            ui.label(
+                RichText::new(download_progress(d.bytes.load(Relaxed)))
+                    .small()
+                    .color(DIM),
+            );
+        } else if state.offer_download
+            && pill(
+                ui,
+                false,
+                "Download neural voice (39 MB from Hugging Face)",
+                width,
+            )
+            .clicked()
+        {
+            self.start_download();
+        }
+        if let Some(err) = &self.download_err {
+            ui.label(RichText::new(err).small().color(STRONG));
+        }
+        // a failed swap can leave the old model playing: show the error
+        // whatever the state says
+        if let Some(e) = &self.engine {
+            let (_, _, _, err) = e.neural_status();
+            if !err.is_empty() {
+                ui.label(
+                    RichText::new(format!("Neural voice could not load: {err}"))
+                        .small()
+                        .color(STRONG),
+                );
+            }
+        }
+    }
+
+    /// "Neural model" row in More settings: Full (llvc) / Light (llvc_nc).
+    fn model_choice(&mut self, ui: &mut egui::Ui, width: f32) {
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.label("Neural model");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // right-to-left: Light first so Full ends up on the left
+                for (name, label) in [("llvc_nc", "Light"), ("llvc", "Full")] {
+                    if pill(ui, self.params.neural_model == name, label, 64.0).clicked()
+                        && self.params.neural_model != name
+                    {
+                        self.params.neural_model = name.into();
+                        self.download_err = None;
+                        self.changed();
+                    }
+                }
+            });
+        });
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
@@ -750,6 +957,14 @@ impl App {
                 .small()
                 .color(DIM),
             );
+            let (_, late, _, _) = e.neural_status();
+            if late > 0 {
+                ui.label(
+                    RichText::new(format!("Neural voice fell behind {late}× (computer busy)"))
+                        .small()
+                        .color(DIM),
+                );
+            }
         }
     }
 
@@ -839,5 +1054,136 @@ impl App {
         if ch {
             self.changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neural_off_keeps_voice_controls_and_offers_nothing() {
+        for present in [false, true] {
+            for downloading in [false, true] {
+                assert_eq!(
+                    neural_ui(false, present, downloading),
+                    NeuralUi {
+                        voice_enabled: true,
+                        offer_download: false
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neural_on_grays_voice_and_offers_missing_model_once() {
+        let s = neural_ui(true, false, false);
+        assert!(!s.voice_enabled);
+        assert!(s.offer_download);
+        // present model: nothing to download
+        assert!(!neural_ui(true, true, false).offer_download);
+        // a download already running: no second button
+        assert!(!neural_ui(true, false, true).offer_download);
+        assert!(!neural_ui(true, false, true).voice_enabled);
+    }
+
+    fn test_app(p: Params) -> App {
+        App {
+            params: p,
+            engine: None,
+            error: None,
+            devices: Devices::default(),
+            changed_at: None,
+            advanced: true,
+            f0_in: 0.0,
+            f0_out: 0.0,
+            meter_in: 0.0,
+            meter_out: 0.0,
+            health: Health::new(),
+            notice: None,
+            calib: None,
+            calib_msg: None,
+            calib_job: None,
+            download: None,
+            download_err: None,
+        }
+    }
+
+    /// Lay the controls out offscreen; returns every text drawn.
+    fn drawn(app: &mut App) -> Vec<String> {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut out = Vec::new();
+        // two passes: egui sizes some widgets on the first
+        for _ in 0..2 {
+            let full = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.controls(ui, 300.0));
+            });
+            out = full
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+        out
+    }
+
+    const NOTE: &str = "The neural voice sets pitch and formants";
+    const BUTTON: &str = "Download neural voice (39 MB from Hugging Face)";
+
+    #[test]
+    fn window_states_render() {
+        // off: switch and model row, no note, no download offer
+        let mut app = test_app(Params::default());
+        let t = drawn(&mut app);
+        for want in [
+            "Neural voice",
+            "Neural model",
+            "Full",
+            "Light",
+            "Tune to my voice",
+        ] {
+            assert!(t.iter().any(|s| s == want), "{want} missing: {t:?}");
+        }
+        assert!(!t.iter().any(|s| s == NOTE || s == BUTTON));
+
+        // on with a model that is not on disk: note and download offer
+        let mut app = test_app(Params {
+            neural: true,
+            neural_model: "no-such-model".into(),
+            ..Params::default()
+        });
+        let t = drawn(&mut app);
+        assert!(t.iter().any(|s| s == NOTE));
+        assert!(t.iter().any(|s| s == BUTTON));
+
+        // downloading: progress instead of the button
+        app.download = Some(Download {
+            name: "no-such-model".into(),
+            bytes: Arc::new(AtomicU64::new(5_000_000)),
+            job: std::thread::spawn(|| Err("test".into())),
+        });
+        let t = drawn(&mut app);
+        assert!(t.iter().any(|s| s == "Downloading… 5.0 / 39 MB"), "{t:?}");
+        assert!(!t.iter().any(|s| s == BUTTON));
+
+        // the download failed: error shown, button back
+        while !app.download.as_ref().unwrap().job.is_finished() {
+            std::thread::yield_now();
+        }
+        app.poll_download();
+        let t = drawn(&mut app);
+        assert!(t.iter().any(|s| s == "Download failed: test"), "{t:?}");
+        assert!(t.iter().any(|s| s == BUTTON));
+    }
+
+    #[test]
+    fn progress_text() {
+        assert_eq!(download_progress(0), "Downloading… 0.0 / 39 MB");
+        assert_eq!(download_progress(12_345_678), "Downloading… 12.3 / 39 MB");
     }
 }

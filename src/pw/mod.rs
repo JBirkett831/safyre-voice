@@ -67,6 +67,8 @@ pub struct Shared {
     pub tap_on: AtomicBool,
     /// The tap ring was full: samples were lost.
     pub tap_overflow: AtomicBool,
+    /// Neural output is what's heard (`Meters::neural`).
+    pub neural: AtomicBool,
 }
 
 impl Shared {
@@ -294,6 +296,7 @@ impl CapCtx {
         sh.out_peak.set(m.out_peak);
         sh.f0_in.set(m.f0_in);
         sh.f0_out.set(m.f0_out);
+        sh.neural.store(m.neural, Relaxed);
         sh.dsp_latency.set(m.latency);
         sh.quantum.store(n as u32, Relaxed);
         sh.capture_cycles.fetch_add(1, Relaxed);
