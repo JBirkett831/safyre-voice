@@ -18,6 +18,7 @@ pub struct Intonation {
     pub expand: f32,
     ref_log: f32,
     tau_s: f32,
+    voiced_s: f32,
 }
 
 pub const SEED_F0: f32 = 120.0;
@@ -31,6 +32,7 @@ impl Intonation {
             expand: 0.0,
             ref_log: SEED_F0.ln(),
             tau_s: 2.0,
+            voiced_s: 0.0,
         }
     }
 
@@ -39,7 +41,10 @@ impl Intonation {
         if !(40.0..=800.0).contains(&f0) {
             return;
         }
-        let k = 1.0 - (-period_s / self.tau_s).exp();
+        // cumulative mean until tau seconds of voicing, then an EMA: the
+        // reference settles on the speaker within the first words
+        self.voiced_s = (self.voiced_s + period_s).min(self.tau_s);
+        let k = (period_s / (self.voiced_s + 0.05)).max(1.0 - (-period_s / self.tau_s).exp());
         self.ref_log += k * (f0.ln() - self.ref_log);
     }
 
@@ -91,6 +96,19 @@ mod tests {
         }
         assert!((i.reference_hz() - 105.0).abs() < 1.0);
         assert!((105.0 * i.ratio(105.0) - 200.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn reference_settles_within_half_a_second() {
+        let mut i = Intonation::new();
+        for _ in 0..50 {
+            i.observe(90.0, 1.0 / 90.0); // ~0.55 s
+        }
+        assert!(
+            (i.reference_hz() - 90.0).abs() < 3.0,
+            "{}",
+            i.reference_hz()
+        );
     }
 
     #[test]
