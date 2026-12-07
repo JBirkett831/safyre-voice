@@ -88,6 +88,8 @@ struct CapCtx {
     monitor_on: bool,
     monitor_gain: f32,
     buf: Vec<f32>,
+    /// Copy of the input when PipeWire hands us a misaligned chunk.
+    inbuf: Vec<f32>,
 }
 
 struct OutCtx {
@@ -138,19 +140,24 @@ fn note_state(shared: &Shared, slot: &AtomicI32, state: c_int, error: *const c_c
     }
 }
 
+// State callbacks run on the main loop while the data thread may hold a
+// `&mut` to the same context, so they only touch fields the data thread
+// never writes (`shared`, `is_source`), through raw field pointers.
+
 unsafe extern "C" fn on_capture_state(data: *mut c_void, _old: c_int, st: c_int, e: *const c_char) {
-    let ctx = unsafe { &*(data as *const CapCtx) };
-    note_state(&ctx.shared, &ctx.shared.capture_state, st, e);
+    let shared: &Shared = unsafe { &*std::ptr::addr_of!((*(data as *const CapCtx)).shared) };
+    note_state(shared, &shared.capture_state, st, e);
 }
 
 unsafe extern "C" fn on_output_state(data: *mut c_void, _old: c_int, st: c_int, e: *const c_char) {
-    let ctx = unsafe { &*(data as *const OutCtx) };
-    let slot = if ctx.is_source {
-        &ctx.shared.source_state
+    let p = data as *const OutCtx;
+    let shared: &Shared = unsafe { &*std::ptr::addr_of!((*p).shared) };
+    let slot = if unsafe { std::ptr::addr_of!((*p).is_source).read() } {
+        &shared.source_state
     } else {
-        &ctx.shared.monitor_state
+        &shared.monitor_state
     };
-    note_state(&ctx.shared, slot, st, e);
+    note_state(shared, slot, st, e);
 }
 
 /// First data plane of a dequeued buffer.
@@ -170,6 +177,9 @@ unsafe fn plane(b: *mut pw_buffer) -> Option<&'static mut spa_data> {
 
 unsafe extern "C" fn on_capture(data: *mut c_void) {
     let ctx = unsafe { &mut *(data as *mut CapCtx) };
+    if ctx.stream.is_null() {
+        return;
+    }
     let lib = ctx.lib;
     let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
     if b.is_null() {
@@ -181,9 +191,18 @@ unsafe extern "C" fn on_capture(data: *mut c_void) {
         let off = (chunk.offset as usize).min(max);
         let size = (chunk.size as usize).min(max - off);
         let n = (size / 4).min(ctx.buf.len());
-        let input =
-            unsafe { std::slice::from_raw_parts((d.data as *const u8).add(off) as *const f32, n) };
-        ctx.run(input);
+        let ptr = unsafe { (d.data as *const u8).add(off) };
+        if (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            let input = unsafe { std::slice::from_raw_parts(ptr as *const f32, n) };
+            ctx.run(input);
+        } else {
+            // never build a misaligned &[f32]: copy the bytes (no allocation,
+            // `take` leaves an empty Vec behind for the duration)
+            let mut tmp = std::mem::take(&mut ctx.inbuf);
+            unsafe { std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr() as *mut u8, n * 4) };
+            ctx.run(&tmp[..n]);
+            ctx.inbuf = tmp;
+        }
     }
     let mut t = pw_time::default();
     if unsafe { (lib.pw_stream_get_time_n)(ctx.stream, &mut t, std::mem::size_of::<pw_time>()) }
@@ -236,12 +255,17 @@ impl CapCtx {
 
 unsafe extern "C" fn on_output(data: *mut c_void) {
     let ctx = unsafe { &mut *(data as *mut OutCtx) };
+    if ctx.stream.is_null() {
+        return;
+    }
     let lib = ctx.lib;
     let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
     if b.is_null() {
         return;
     }
-    if let Some(d) = unsafe { plane(b) } {
+    if let Some(d) = unsafe { plane(b) }
+        && (d.data as usize).is_multiple_of(std::mem::align_of::<f32>())
+    {
         let max = d.maxsize as usize / 4;
         let req = unsafe { (*b).requested } as usize;
         let fallback = ctx.shared.quantum.load(Relaxed).max(64) as usize;
@@ -323,9 +347,12 @@ pub(crate) fn quote_value(v: &str) -> String {
     quote(v)
 }
 
+/// A connected stream and its callback data. `ctx` comes from
+/// `Box::into_raw` and is turned back into a Box only after the stream is
+/// destroyed (PipeWire holds the raw pointer until then).
 struct Node<T> {
     stream: *mut pw_stream,
-    ctx: Box<T>,
+    ctx: *mut T,
 }
 
 pub struct Engine {
@@ -386,6 +413,7 @@ impl Engine {
                 monitor_on: false,
                 monitor_gain: 0.0,
                 buf: vec![0.0; RING],
+                inbuf: vec![0.0; RING],
             })),
             parked_monitor: Some(Box::new(OutCtx {
                 lib,
@@ -415,14 +443,17 @@ impl Engine {
                 quote(SOURCE_DESCRIPTION),
                 e.common
             );
-            e.source = Some(e.make(
-                source_ctx,
-                "Safyre Voice",
-                &props,
-                &OUTPUT_EVENTS,
-                SPA_DIRECTION_OUTPUT,
-                PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
-            )?);
+            e.source = Some(
+                e.make(
+                    source_ctx,
+                    "Safyre Voice",
+                    &props,
+                    &OUTPUT_EVENTS,
+                    SPA_DIRECTION_OUTPUT,
+                    PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+                )
+                .map_err(|(_, err)| err)?,
+            );
             e.connect_capture()?;
             if p.monitor {
                 e.connect_monitor()?;
@@ -441,20 +472,40 @@ impl Engine {
         unsafe { (self.lib.pw_thread_loop_unlock)(self.tl) }
     }
 
-    /// Create and connect a stream whose callback data is `ctx`.
+    /// Create and connect a stream whose callback data is `ctx`. On failure
+    /// the context comes back so it can be parked and reused.
     fn make<T: HasStream>(
         &self,
-        mut ctx: Box<T>,
+        ctx: Box<T>,
         name: &str,
         props: &str,
         events: &'static pw_stream_events,
         dir: u32,
         flags: u32,
-    ) -> Result<Node<T>, String> {
-        let data = &mut *ctx as *mut T as *mut c_void;
-        let s = create_stream(self.lib, self.tl, data, name, props, events, dir, flags)?;
-        ctx.set_stream(s);
-        Ok(Node { stream: s, ctx })
+    ) -> Result<Node<T>, (Box<T>, String)> {
+        let raw = Box::into_raw(ctx);
+        match create_stream(
+            self.lib,
+            self.tl,
+            raw as *mut c_void,
+            name,
+            props,
+            events,
+            dir,
+            flags,
+        ) {
+            Ok(s) => {
+                // loop is locked: no callback can run before the stream is set
+                unsafe { (*raw).set_stream(s) };
+                Ok(Node {
+                    stream: s,
+                    ctx: raw,
+                })
+            }
+            // create_stream destroyed any half-made stream: nothing refers
+            // to the context any more
+            Err(e) => Err((unsafe { Box::from_raw(raw) }, e)),
+        }
     }
 
     fn connect_capture(&mut self) -> Result<(), String> {
@@ -481,7 +532,10 @@ impl Engine {
                 self.capture = Some(n);
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err((ctx, e)) => {
+                self.parked_capture = Some(ctx);
+                Err(e)
+            }
         }
     }
 
@@ -497,20 +551,29 @@ impl Engine {
             quote("Safyre Voice monitor"),
             self.common
         );
-        self.monitor = Some(self.make(
+        match self.make(
             ctx,
             "Safyre Voice monitor",
             &props,
             &OUTPUT_EVENTS,
             SPA_DIRECTION_OUTPUT,
             PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
-        )?);
-        Ok(())
+        ) {
+            Ok(n) => {
+                self.monitor = Some(n);
+                Ok(())
+            }
+            Err((ctx, e)) => {
+                self.parked_monitor = Some(ctx);
+                Err(e)
+            }
+        }
     }
 
     fn destroy<T: HasStream>(&self, n: Node<T>) -> Box<T> {
         unsafe { (self.lib.pw_stream_destroy)(n.stream) };
-        let mut ctx = n.ctx;
+        // the stream is gone, so PipeWire no longer holds the pointer
+        let mut ctx = unsafe { Box::from_raw(n.ctx) };
         ctx.set_stream(std::ptr::null_mut());
         ctx
     }

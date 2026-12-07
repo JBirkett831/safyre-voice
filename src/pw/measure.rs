@@ -84,7 +84,7 @@ unsafe extern "C" fn on_emit(data: *mut c_void) {
         let buf = (*b).buffer;
         if !buf.is_null() && (*buf).n_datas > 0 {
             let d = &mut *(*buf).datas;
-            if !d.data.is_null() && !d.chunk.is_null() {
+            if !d.data.is_null() && !d.chunk.is_null() && (d.data as usize).is_multiple_of(4) {
                 let max = d.maxsize as usize / 4;
                 let req = (*b).requested as usize;
                 let n = if req > 0 { req } else { 128 }.min(max);
@@ -147,7 +147,13 @@ unsafe extern "C" fn on_record(data: *mut c_void) {
                 let ch = &*d.chunk;
                 let off = (ch.offset as usize).min(d.maxsize as usize);
                 let n = (ch.size as usize).min(d.maxsize as usize - off) / 4;
-                let x = std::slice::from_raw_parts((d.data as *const u8).add(off) as *const f32, n);
+                let ptr = (d.data as *const u8).add(off);
+                // a misaligned chunk is skipped (diagnostic tool only)
+                let x: &[f32] = if (ptr as usize).is_multiple_of(4) {
+                    std::slice::from_raw_parts(ptr as *const f32, n)
+                } else {
+                    &[]
+                };
                 let pk = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 let old = f32::from_bits(r.peak.load(Relaxed));
                 r.peak.store(pk.max(old).to_bits(), Relaxed);
