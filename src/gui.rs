@@ -66,6 +66,8 @@ struct App {
     calib: Option<(Instant, Vec<f32>)>,
     /// Result of the last calibration, shown under its button.
     calib_msg: Option<String>,
+    /// Calibration analysis running off the UI thread.
+    calib_job: Option<std::thread::JoinHandle<Result<crate::calib::Calibration, String>>>,
 }
 
 /// Length of the "Tune to my voice" recording.
@@ -163,6 +165,7 @@ impl App {
             notice,
             calib: None,
             calib_msg: None,
+            calib_job: None,
         };
         app.start();
         app
@@ -263,7 +266,7 @@ impl App {
         };
         if self.calib.is_some() {
             self.finish_calib();
-        } else {
+        } else if self.calib_job.is_none() {
             e.set_tap(true);
             self.calib = Some((Instant::now(), Vec::with_capacity(48000 * 7)));
             self.calib_msg = None;
@@ -271,11 +274,23 @@ impl App {
     }
 
     fn poll_calib(&mut self) {
+        if self.calib_job.as_ref().is_some_and(|j| j.is_finished()) {
+            let r = self.calib_job.take().unwrap().join();
+            match r.unwrap_or_else(|_| Err("Voice analysis failed".into())) {
+                Ok(c) => self.apply_calib(c),
+                Err(m) => self.calib_msg = Some(m),
+            }
+        }
         let Some((t0, buf)) = &mut self.calib else {
             return;
         };
-        let Some(e) = &mut self.engine else {
+        // a restarted engine (new streams) is not recording any more
+        let Some(e) = self.engine.as_mut().filter(|e| e.tap_ok()) else {
             self.calib = None;
+            if let Some(e) = &mut self.engine {
+                e.set_tap(false);
+            }
+            self.calib_msg = Some("Recording interrupted (audio restarted), try again".into());
             return;
         };
         e.read_tap(buf);
@@ -285,28 +300,37 @@ impl App {
     }
 
     fn finish_calib(&mut self) {
-        let Some((_, buf)) = self.calib.take() else {
+        let Some((t0, mut buf)) = self.calib.take() else {
             return;
         };
         if let Some(e) = &mut self.engine {
+            e.read_tap(&mut buf);
             e.set_tap(false);
         }
-        match crate::calib::calibrate(crate::SR, &buf) {
-            Ok(c) => {
-                self.params.pitch_mode = PitchMode::Target;
-                self.params.target_hz = c.target_hz.round();
-                self.params.formant = (c.formant * 100.0).round() / 100.0;
-                self.params.preset = "Custom".into();
-                self.calib_msg = Some(format!(
-                    "Your voice ≈ {:.0} Hz → {:.0} Hz, formants +{:.0} %",
-                    c.f0,
-                    self.params.target_hz,
-                    (self.params.formant - 1.0) * 100.0
-                ));
-                self.changed();
-            }
-            Err(m) => self.calib_msg = Some(m),
+        // a stalled microphone delivers less than the elapsed time
+        let expected = t0.elapsed().as_secs_f32().min(CALIB_LEN.as_secs_f32()) * crate::SR;
+        if (buf.len() as f32) < 0.8 * expected {
+            self.calib_msg = Some("The microphone stopped sending sound, try again".into());
+            return;
         }
+        self.calib_msg = Some("Analysing…".into());
+        self.calib_job = Some(std::thread::spawn(move || {
+            crate::calib::calibrate(crate::SR, &buf)
+        }));
+    }
+
+    fn apply_calib(&mut self, c: crate::calib::Calibration) {
+        self.params.pitch_mode = PitchMode::Target;
+        self.params.target_hz = c.target_hz.round();
+        self.params.formant = (c.formant * 100.0).round() / 100.0;
+        self.params.preset = "Custom".into();
+        self.calib_msg = Some(format!(
+            "Your voice ≈ {:.0} Hz → {:.0} Hz, formants +{:.0} %",
+            c.f0,
+            self.params.target_hz,
+            (self.params.formant - 1.0) * 100.0
+        ));
+        self.changed();
     }
 
     fn poll_meters(&mut self) {

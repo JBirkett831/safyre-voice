@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 pub const SOURCE_NAME: &str = "safyre_voice";
 pub const SOURCE_DESCRIPTION: &str = "Safyre Voice";
 const RING: usize = 1 << 14;
-/// Tap ring: ~1.4 s at 48 kHz; the window drains it every frame.
-const TAP_RING: usize = 1 << 16;
+/// Tap ring: ~10.9 s at 48 kHz, longer than the calibration recording, so
+/// nothing is lost when the window does not repaint (hidden, minimised).
+const TAP_RING: usize = 1 << 19;
 
 /// f32 stored in an atomic.
 #[derive(Default)]
@@ -61,6 +62,8 @@ pub struct Shared {
     pub last_error: Mutex<String>,
     /// Copy the dry input to the tap ring (voice calibration).
     pub tap_on: AtomicBool,
+    /// The tap ring was full: samples were lost.
+    pub tap_overflow: AtomicBool,
 }
 
 impl Shared {
@@ -251,6 +254,7 @@ impl CapCtx {
         if sh.tap_on.load(Relaxed) {
             for &s in input {
                 if self.tap.push(s).is_err() {
+                    sh.tap_overflow.store(true, Relaxed);
                     break;
                 }
             }
@@ -672,7 +676,13 @@ impl Engine {
                 c.commit_all();
             }
         }
+        self.shared.tap_overflow.store(false, Relaxed);
         self.shared.tap_on.store(on, Relaxed);
+    }
+
+    /// The tap is recording (false after an engine restart).
+    pub fn tap_ok(&self) -> bool {
+        self.shared.tap_on.load(Relaxed) && !self.shared.tap_overflow.load(Relaxed)
     }
 
     /// Append the tapped input that arrived since the last call.
