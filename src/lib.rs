@@ -1,6 +1,7 @@
 //! Safyre Voice: live male-to-feminine voice changer.
 
 pub mod analysis;
+pub mod calib;
 pub mod devices;
 pub mod dsp;
 pub mod eval;

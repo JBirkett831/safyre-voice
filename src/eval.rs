@@ -1045,6 +1045,7 @@ pub fn run(
     p: &Params,
     out_dir: Option<&Path>,
     room: Option<Room>,
+    calibrate: bool,
 ) -> Result<String, String> {
     let models = train_models(corpus)?;
     let male_paths = wavs(&corpus.join("test/male"));
@@ -1053,9 +1054,40 @@ pub fn run(
     if let Some(d) = out_dir {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    let speaker = |path: &PathBuf| -> String {
+        let n = path.file_stem().unwrap_or_default().to_string_lossy();
+        n.split('_').next().unwrap_or("").to_string()
+    };
+    // per speaker: calibrate on their first three sentences
+    let mut cal_lines = String::new();
+    let mut per_speaker: Vec<(String, Params)> = vec![];
+    if calibrate {
+        let mut names: Vec<String> = male_paths.iter().map(speaker).collect();
+        names.dedup();
+        for sp in names {
+            let mut x = vec![];
+            for path in male_paths.iter().filter(|q| speaker(q) == sp).take(3) {
+                x.extend(read_test(path, room)?);
+            }
+            let c = crate::calib::calibrate(SR, &x)?;
+            cal_lines.push_str(&format!(
+                "  {sp}: F0 {:.0} Hz, F2 {:.0}, F3 {:.0} -> target {:.0} Hz, formants x{:.3}\n",
+                c.f0, c.f2, c.f3, c.target_hz, c.formant
+            ));
+            let mut q = p.clone();
+            q.target_hz = c.target_hz;
+            q.formant = c.formant;
+            per_speaker.push((sp, q));
+        }
+    }
     let conv: Vec<FileStats> = par_map(&male_paths, |path| {
         let x = read_test(path, room)?;
-        let y = process_offline(SR, p, &x, 128);
+        let sp = speaker(path);
+        let pp = per_speaker
+            .iter()
+            .find(|(n, _)| *n == sp)
+            .map_or(p, |(_, q)| q);
+        let y = process_offline(SR, pp, &x, 128);
         let name = path
             .file_stem()
             .unwrap_or_default()
@@ -1118,6 +1150,10 @@ pub fn run(
         vf(&conv),
         eps(&conv)
     ));
+    if calibrate {
+        s.push_str("\ncalibration (first three sentences per speaker):\n");
+        s.push_str(&cal_lines);
+    }
     s.push_str("\nconverted, per speaker: female % frames F0+MFCC / MFCC only, F0 median\n");
     let mut spk: Vec<String> = conv
         .iter()

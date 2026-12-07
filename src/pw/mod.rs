@@ -12,12 +12,14 @@ use crate::dsp::filters::db_to_lin;
 use crate::params::Params;
 use ffi::*;
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 pub const SOURCE_NAME: &str = "safyre_voice";
 pub const SOURCE_DESCRIPTION: &str = "Safyre Voice";
 const RING: usize = 1 << 14;
+/// Tap ring: ~1.4 s at 48 kHz; the window drains it every frame.
+const TAP_RING: usize = 1 << 16;
 
 /// f32 stored in an atomic.
 #[derive(Default)]
@@ -57,6 +59,8 @@ pub struct Shared {
     pub source_state: AtomicI32,
     pub monitor_state: AtomicI32,
     pub last_error: Mutex<String>,
+    /// Copy the dry input to the tap ring (voice calibration).
+    pub tap_on: AtomicBool,
 }
 
 impl Shared {
@@ -86,6 +90,8 @@ struct CapCtx {
     seen: u64,
     to_source: rtrb::Producer<f32>,
     to_monitor: rtrb::Producer<f32>,
+    /// Dry input for the window's voice calibration (while `tap_on`).
+    tap: rtrb::Producer<f32>,
     monitor_on: bool,
     monitor_gain: f32,
     monitor_gain_target: f32,
@@ -236,6 +242,13 @@ impl CapCtx {
             self.monitor_gain_target = db_to_lin(p.monitor_db);
             self.seen = v;
         }
+        if sh.tap_on.load(Relaxed) {
+            for &s in input {
+                if self.tap.push(s).is_err() {
+                    break;
+                }
+            }
+        }
         let out = &mut self.buf[..n];
         self.voice.process(input, out);
         let mut lost = 0u64;
@@ -382,6 +395,7 @@ pub struct Engine {
     quantum: u32,
     input: Option<String>,
     monitor_target: Option<String>,
+    tap: rtrb::Consumer<f32>,
 }
 
 // All PipeWire calls go through the thread-loop lock.
@@ -410,6 +424,7 @@ impl Engine {
         );
         let (src_tx, src_rx) = rtrb::RingBuffer::new(RING);
         let (mon_tx, mon_rx) = rtrb::RingBuffer::new(RING);
+        let (tap_tx, tap_rx) = rtrb::RingBuffer::new(TAP_RING);
         let mut e = Engine {
             lib,
             tl,
@@ -425,6 +440,7 @@ impl Engine {
                 seen: u64::MAX,
                 to_source: src_tx,
                 to_monitor: mon_tx,
+                tap: tap_tx,
                 monitor_on: false,
                 monitor_gain: 0.0,
                 monitor_gain_target: 0.0,
@@ -443,6 +459,7 @@ impl Engine {
             quantum: p.quantum,
             input: p.input_device.clone(),
             monitor_target: p.monitor_device.clone(),
+            tap: tap_rx,
         };
         let source_ctx = Box::new(OutCtx {
             lib,
@@ -638,6 +655,29 @@ impl Engine {
     /// `Params::quantum` needs a new engine.
     pub fn quantum(&self) -> u32 {
         self.quantum
+    }
+
+    /// Start (true) or stop copying the dry microphone signal for
+    /// `read_tap`; starting forgets anything left from before.
+    pub fn set_tap(&mut self, on: bool) {
+        if on {
+            let k = self.tap.slots();
+            if let Ok(c) = self.tap.read_chunk(k) {
+                c.commit_all();
+            }
+        }
+        self.shared.tap_on.store(on, Relaxed);
+    }
+
+    /// Append the tapped input that arrived since the last call.
+    pub fn read_tap(&mut self, out: &mut Vec<f32>) {
+        let k = self.tap.slots();
+        if let Ok(c) = self.tap.read_chunk(k) {
+            let (a, b) = c.as_slices();
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            c.commit_all();
+        }
     }
 
     pub fn source_node_id(&self) -> Option<u32> {

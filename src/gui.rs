@@ -62,7 +62,14 @@ struct App {
     health: Health,
     /// One-off message (e.g. settings file was unreadable).
     notice: Option<String>,
+    /// "Tune to my voice" recording in progress: start time and audio.
+    calib: Option<(Instant, Vec<f32>)>,
+    /// Result of the last calibration, shown under its button.
+    calib_msg: Option<String>,
 }
+
+/// Length of the "Tune to my voice" recording.
+const CALIB_LEN: Duration = Duration::from_secs(6);
 
 /// Watches the running engine: stream errors or a capture stream that has
 /// stopped cycling (PipeWire restarted, device gone) lead to a restart with
@@ -154,6 +161,8 @@ impl App {
             meter_out: 0.0,
             health: Health::new(),
             notice,
+            calib: None,
+            calib_msg: None,
         };
         app.start();
         app
@@ -243,6 +252,60 @@ impl App {
             if let Err(e) = params::save(&self.params) {
                 self.error = Some(format!("cannot save settings: {e}"));
             }
+        }
+    }
+
+    /// Start or finish the voice calibration recording.
+    fn toggle_calib(&mut self) {
+        let Some(e) = &mut self.engine else {
+            self.calib_msg = Some("The engine is not running".into());
+            return;
+        };
+        if self.calib.is_some() {
+            self.finish_calib();
+        } else {
+            e.set_tap(true);
+            self.calib = Some((Instant::now(), Vec::with_capacity(48000 * 7)));
+            self.calib_msg = None;
+        }
+    }
+
+    fn poll_calib(&mut self) {
+        let Some((t0, buf)) = &mut self.calib else {
+            return;
+        };
+        let Some(e) = &mut self.engine else {
+            self.calib = None;
+            return;
+        };
+        e.read_tap(buf);
+        if t0.elapsed() >= CALIB_LEN {
+            self.finish_calib();
+        }
+    }
+
+    fn finish_calib(&mut self) {
+        let Some((_, buf)) = self.calib.take() else {
+            return;
+        };
+        if let Some(e) = &mut self.engine {
+            e.set_tap(false);
+        }
+        match crate::calib::calibrate(crate::SR, &buf) {
+            Ok(c) => {
+                self.params.pitch_mode = PitchMode::Target;
+                self.params.target_hz = c.target_hz.round();
+                self.params.formant = (c.formant * 100.0).round() / 100.0;
+                self.params.preset = "Custom".into();
+                self.calib_msg = Some(format!(
+                    "Your voice ≈ {:.0} Hz → {:.0} Hz, formants +{:.0} %",
+                    c.f0,
+                    self.params.target_hz,
+                    (self.params.formant - 1.0) * 100.0
+                ));
+                self.changed();
+            }
+            Err(m) => self.calib_msg = Some(m),
         }
     }
 
@@ -396,6 +459,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_health();
         self.poll_meters();
+        self.poll_calib();
         self.save_if_due(false);
         ctx.request_repaint_after(Duration::from_millis(50));
         egui::CentralPanel::default()
@@ -508,6 +572,28 @@ impl App {
                 ch = true;
             }
         });
+        ui.add_space(2.0);
+        let label = match &self.calib {
+            Some((t0, _)) => format!(
+                "Listening… read a sentence ({} s)",
+                CALIB_LEN.saturating_sub(t0.elapsed()).as_secs() + 1
+            ),
+            None => "Tune to my voice".to_string(),
+        };
+        if pill(
+            ui,
+            self.calib.is_some(),
+            &label,
+            (2.0 * 104.0 + 8.0f32).max(width * 0.8),
+        )
+        .on_hover_text("Speak for a few seconds: sets pitch and formants for your voice")
+        .clicked()
+        {
+            self.toggle_calib();
+        }
+        if let Some(m) = &self.calib_msg {
+            ui.label(RichText::new(m).small().color(DIM));
+        }
         let p = &mut self.params;
         ch |= match p.pitch_mode {
             PitchMode::Target => slider(ui, width, "Pitch", &mut p.target_hz, 150.0..=260.0, |v| {
