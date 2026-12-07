@@ -249,6 +249,7 @@ fn headless(args: &[String]) -> Result<(), String> {
     );
     let t0 = std::time::Instant::now();
     let quiet = args.iter().any(|a| a == "--quiet");
+    let mut next_neural = std::time::Duration::from_secs(5);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let s = &engine.shared;
@@ -268,6 +269,23 @@ fn headless(args: &[String]) -> Result<(), String> {
                 s.quantum.load(Relaxed),
                 s.underruns.load(Relaxed),
                 s.dropped.load(Relaxed)
+            );
+        }
+        if p.neural && t0.elapsed() >= next_neural {
+            next_neural += std::time::Duration::from_secs(5);
+            let (state, late, rt, nerr) = engine.neural_status();
+            println!(
+                "neural {state:?} | late {late} | rt {} | chunk max {} us | latency ~{:.1} ms | xruns {} drops {}{}",
+                if rt { "yes" } else { "no" },
+                engine.neural_chunk_us_max(),
+                s.latency_ms(),
+                s.underruns.load(Relaxed),
+                s.dropped.load(Relaxed),
+                if nerr.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | error: {nerr}")
+                }
             );
         }
         let err = s.last_error.lock().unwrap().clone();

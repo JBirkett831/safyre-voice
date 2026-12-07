@@ -9,8 +9,11 @@ pub mod measure;
 use crate::SR;
 use crate::dsp::chain::Voice;
 use crate::dsp::filters::db_to_lin;
+use crate::neural::path::{NeuralPath, margin_for_quantum};
+use crate::neural::worker::{NeuralState, Worker};
 use crate::params::Params;
 use ffi::*;
+use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -427,6 +430,14 @@ pub struct Engine {
     input: Option<String>,
     monitor_target: Option<String>,
     tap: rtrb::Consumer<f32>,
+    /// Runs LLVC for the capture `Voice`. The `Voice` (inside the parked or
+    /// live `CapCtx`) is built once and kept across capture reconnects, so
+    /// one worker serves the engine's whole life.
+    worker: Worker,
+    neural_on: bool,
+    neural_model: String,
+    /// Model name of the last load sent to the worker.
+    requested: RefCell<Option<String>>,
 }
 
 // All PipeWire calls go through the thread-loop lock.
@@ -456,6 +467,14 @@ impl Engine {
         let (src_tx, src_rx) = rtrb::RingBuffer::new(RING);
         let (mon_tx, mon_rx) = rtrb::RingBuffer::new(RING);
         let (tap_tx, tap_rx) = rtrb::RingBuffer::new(TAP_RING);
+        let (worker, ends) = Worker::spawn();
+        let mut voice = Voice::new(SR, p);
+        // before any stream exists: the capture callback never sees the
+        // path change under it
+        voice.attach_neural(NeuralPath::worker(
+            ends,
+            margin_for_quantum(p.quantum as usize),
+        ));
         let mut e = Engine {
             lib,
             tl,
@@ -466,7 +485,7 @@ impl Engine {
             parked_capture: Some(Box::new(CapCtx {
                 lib,
                 stream: std::ptr::null_mut(),
-                voice: Voice::new(SR, p),
+                voice,
                 shared: shared.clone(),
                 seen: u64::MAX,
                 to_source: src_tx,
@@ -492,7 +511,14 @@ impl Engine {
             input: p.input_device.clone(),
             monitor_target: p.monitor_device.clone(),
             tap: tap_rx,
+            worker,
+            neural_on: p.neural,
+            neural_model: p.neural_model.clone(),
+            requested: RefCell::new(None),
         };
+        if p.neural {
+            e.load_neural(false);
+        }
         let source_ctx = Box::new(OutCtx {
             lib,
             stream: std::ptr::null_mut(),
@@ -655,6 +681,13 @@ impl Engine {
     /// when their device or the monitor switch changed.
     pub fn update(&mut self, p: &Params) -> Result<(), String> {
         self.shared.set_params(p);
+        let model_changed = p.neural_model != self.neural_model;
+        let switched_on = p.neural && !self.neural_on;
+        self.neural_on = p.neural;
+        self.neural_model = p.neural_model.clone();
+        if p.neural && (model_changed || switched_on) {
+            self.load_neural(false);
+        }
         let mut r = Ok(());
         self.lock();
         if p.input_device != self.input {
@@ -722,6 +755,44 @@ impl Engine {
             out.extend_from_slice(b);
             c.commit_all();
         }
+    }
+
+    /// Send a load for `neural_model` to the worker unless it is already
+    /// loaded or loading (`force`: always). A missing file is only loaded
+    /// (to report Missing with its path) when an earlier model is running;
+    /// otherwise the state simply stays Missing.
+    fn load_neural(&self, force: bool) {
+        let name = &self.neural_model;
+        let sh = self.worker.shared();
+        let mut req = self.requested.borrow_mut();
+        let current = req.as_deref() == Some(name.as_str())
+            && matches!(sh.state(), NeuralState::Loading | NeuralState::Ready);
+        if current && !force {
+            return;
+        }
+        if !crate::neural::model_path(name).exists() && req.is_none() {
+            return;
+        }
+        self.worker.load(name);
+        *req = Some(name.clone());
+    }
+
+    /// Load the current model again (after a download).
+    pub fn reload_neural(&self) {
+        self.load_neural(true);
+    }
+
+    /// Neural worker status: state, late (starvation) count, real-time
+    /// priority, last load error (empty if none).
+    pub fn neural_status(&self) -> (NeuralState, u64, bool, String) {
+        let sh = self.worker.shared();
+        let err = sh.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (sh.state(), sh.late.load(Relaxed), sh.rt.load(Relaxed), err)
+    }
+
+    /// Worst LLVC chunk compute time so far, µs.
+    pub fn neural_chunk_us_max(&self) -> u32 {
+        self.worker.shared().chunk_us_max.load(Relaxed)
     }
 
     pub fn source_node_id(&self) -> Option<u32> {

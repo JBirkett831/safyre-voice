@@ -266,6 +266,68 @@ unsafe extern "C" {
 
 const SCHED_FIFO: std::ffi::c_int = 1;
 
+/// `struct sched_attr` (linux/sched/types.h, version 1: 56 bytes).
+#[repr(C)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+unsafe extern "C" {
+    fn syscall(n: std::ffi::c_long, ...) -> std::ffi::c_long;
+}
+
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_SETATTR: std::ffi::c_long = 274;
+#[cfg(target_arch = "x86_64")]
+const SYS_SCHED_SETATTR: std::ffi::c_long = 314;
+
+/// Without real-time priority the scheduler sees a thread busy ~30 % of
+/// the time: it keeps it on an efficiency core or a low clock, where one
+/// chunk takes 6–9 ms instead of ~3.4 ms and the output starves (measured
+/// on an M2 under Asahi). A utilisation clamp of 1024 (allowed without
+/// privileges) asks for a big core at full clock while the worker runs.
+/// Returns true if the kernel took it.
+fn boost_clock() -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        const KEEP_POLICY_PARAMS: u64 = 0x08 | 0x10;
+        const UTIL_CLAMP_MIN: u64 = 0x20;
+        let a = SchedAttr {
+            size: std::mem::size_of::<SchedAttr>() as u32,
+            policy: 0,
+            flags: KEEP_POLICY_PARAMS | UTIL_CLAMP_MIN,
+            nice: 0,
+            priority: 0,
+            runtime: 0,
+            deadline: 0,
+            period: 0,
+            util_min: 1024,
+            util_max: 1024,
+        };
+        // SAFETY: sched_setattr(pid 0 = this thread, &attr, flags 0) with a
+        // fully initialised attr whose size field matches.
+        unsafe {
+            syscall(
+                SYS_SCHED_SETATTR,
+                0 as std::ffi::c_long,
+                &a as *const SchedAttr,
+                0 as std::ffi::c_long,
+            ) == 0
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    false
+}
+
 fn try_rt(shared: &WorkerShared) {
     let p = SchedParam { sched_priority: 10 };
     // SAFETY: plain libc calls on the current thread with a valid param.
@@ -311,6 +373,9 @@ fn run(
     mut tx: rtrb::Producer<Chunk>,
 ) {
     try_rt(&shared);
+    if !shared.rt.load(Ordering::Relaxed) && !boost_clock() {
+        eprintln!("neural worker: no CPU boost (utilisation clamp refused)");
+    }
     let mut model: Option<Model> = None;
     // Key of the last chunk the model processed; any gap resets it.
     let mut prev: Option<u64> = None;
