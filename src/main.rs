@@ -132,7 +132,8 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "--headless" => headless(args),
-        _ => Err(format!("{USAGE}\n(unknown or not yet available: {first})")),
+        "" => safyre_voice::gui::run(),
+        _ => Err(format!("{USAGE}\n(unknown option: {first})")),
     }
 }
 

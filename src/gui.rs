@@ -1,0 +1,593 @@
+//! The window: greyscale, calm, everything in a centred column so the
+//! clipped corners of an oval meniscus drop never hide a control.
+
+use crate::devices::{self, Devices};
+use crate::dsp::filters::lin_to_db;
+use crate::dsp::intonation::PitchMode;
+use crate::params::{self, PRESETS, Params};
+use crate::pw::{Engine, SOURCE_DESCRIPTION};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Vec2,
+};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+const BG: Color32 = Color32::from_gray(22);
+const PANEL: Color32 = Color32::from_gray(32);
+const WIDGET: Color32 = Color32::from_gray(44);
+const HOVER: Color32 = Color32::from_gray(60);
+const ACTIVE: Color32 = Color32::from_gray(80);
+const TEXT: Color32 = Color32::from_gray(225);
+const DIM: Color32 = Color32::from_gray(140);
+const BRIGHT: Color32 = Color32::from_gray(245);
+
+pub fn run() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Safyre Voice")
+            .with_app_id("safyre-voice")
+            .with_inner_size([440.0, 720.0])
+            .with_min_inner_size([320.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Safyre Voice",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+    .map_err(|e| e.to_string())
+}
+
+struct App {
+    params: Params,
+    engine: Option<Engine>,
+    error: Option<String>,
+    devices: Devices,
+    changed_at: Option<Instant>,
+    advanced: bool,
+    f0_in: f32,
+    f0_out: f32,
+    meter_in: f32,
+    meter_out: f32,
+}
+
+fn style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_gray(16);
+    v.faint_bg_color = PANEL;
+    v.code_bg_color = PANEL;
+    v.hyperlink_color = BRIGHT;
+    v.warn_fg_color = BRIGHT;
+    v.error_fg_color = BRIGHT;
+    v.selection.bg_fill = Color32::from_gray(96);
+    v.selection.stroke = Stroke::new(1.0_f32, BRIGHT);
+    v.window_corner_radius = CornerRadius::same(16);
+    v.menu_corner_radius = CornerRadius::same(12);
+    v.window_stroke = Stroke::new(1.0_f32, WIDGET);
+    v.slider_trailing_fill = true;
+    let r = CornerRadius::same(12);
+    for (w, fill) in [
+        (&mut v.widgets.noninteractive, PANEL),
+        (&mut v.widgets.inactive, WIDGET),
+        (&mut v.widgets.hovered, HOVER),
+        (&mut v.widgets.active, ACTIVE),
+        (&mut v.widgets.open, HOVER),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.corner_radius = r;
+        w.bg_stroke = Stroke::NONE;
+        w.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, WIDGET);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, BRIGHT);
+    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, BRIGHT);
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        use egui::TextStyle::*;
+        s.text_styles.insert(Body, FontId::proportional(15.0));
+        s.text_styles.insert(Button, FontId::proportional(15.0));
+        s.text_styles.insert(Small, FontId::proportional(12.5));
+        s.text_styles.insert(Heading, FontId::proportional(22.0));
+        s.text_styles.insert(Monospace, FontId::monospace(14.0));
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.spacing.button_padding = Vec2::new(14.0, 6.0);
+        s.spacing.interact_size.y = 26.0;
+    });
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        style(ctx);
+        let params = params::load();
+        let mut app = App {
+            params,
+            engine: None,
+            error: None,
+            devices: devices::list(),
+            changed_at: None,
+            advanced: false,
+            f0_in: 0.0,
+            f0_out: 0.0,
+            meter_in: 0.0,
+            meter_out: 0.0,
+        };
+        app.start();
+        app
+    }
+
+    fn start(&mut self) {
+        self.engine = None;
+        match Engine::start(&self.params) {
+            Ok(e) => {
+                self.engine = Some(e);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn changed(&mut self) {
+        self.changed_at = Some(Instant::now());
+        if let Some(e) = &mut self.engine
+            && let Err(err) = e.update(&self.params)
+        {
+            self.error = Some(err);
+        }
+    }
+
+    fn save_if_due(&mut self, force: bool) {
+        if let Some(t) = self.changed_at
+            && (force || t.elapsed() > Duration::from_millis(800))
+        {
+            self.changed_at = None;
+            if let Err(e) = params::save(&self.params) {
+                self.error = Some(format!("cannot save settings: {e}"));
+            }
+        }
+    }
+
+    fn poll_meters(&mut self) {
+        let Some(e) = &self.engine else { return };
+        let s = &e.shared;
+        let k = 0.25;
+        let fi = s.f0_in.get();
+        let fo = s.f0_out.get();
+        if fi > 0.0 {
+            self.f0_in = if self.f0_in > 0.0 {
+                self.f0_in + k * (fi - self.f0_in)
+            } else {
+                fi
+            };
+            self.f0_out = if self.f0_out > 0.0 {
+                self.f0_out + k * (fo - self.f0_out)
+            } else {
+                fo
+            };
+        } else {
+            self.f0_in *= 0.0;
+            self.f0_out *= 0.0;
+        }
+        let to_unit = |x: f32| ((lin_to_db(x) + 60.0) / 60.0).clamp(0.0, 1.0);
+        let mi = to_unit(s.in_peak.get());
+        let mo = to_unit(s.out_peak.get());
+        self.meter_in = if mi > self.meter_in {
+            mi
+        } else {
+            self.meter_in * 0.9 + mi * 0.1
+        };
+        self.meter_out = if mo > self.meter_out {
+            mo
+        } else {
+            self.meter_out * 0.9 + mo * 0.1
+        };
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.save_if_due(true);
+    }
+}
+
+fn power_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let d = 88.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click());
+    let p = ui.painter();
+    let c = rect.center();
+    let hover = resp.hovered();
+    if on {
+        p.circle_filled(c, d / 2.0, if hover { Color32::WHITE } else { BRIGHT });
+        p.circle_stroke(
+            c,
+            d / 2.0 - 7.0,
+            Stroke::new(1.5_f32, Color32::from_gray(190)),
+        );
+        p.text(
+            c,
+            Align2::CENTER_CENTER,
+            "On",
+            FontId::proportional(22.0),
+            Color32::from_gray(20),
+        );
+    } else {
+        p.circle_filled(c, d / 2.0, if hover { HOVER } else { WIDGET });
+        p.circle_stroke(
+            c,
+            d / 2.0 - 7.0,
+            Stroke::new(1.5_f32, Color32::from_gray(90)),
+        );
+        p.text(
+            c,
+            Align2::CENTER_CENTER,
+            "Off",
+            FontId::proportional(22.0),
+            DIM,
+        );
+    }
+    resp
+}
+
+fn meter(ui: &mut egui::Ui, width: f32, label: &str, value: f32) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [30.0, 14.0],
+            egui::Label::new(RichText::new(label).small().color(DIM)),
+        );
+        let w = width - 38.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(38));
+        let mut fill = rect;
+        fill.set_width((w * value).max(0.0));
+        if value > 0.01 {
+            let shade = if value > 0.95 { 255 } else { 200 };
+            p.rect_filled(fill, CornerRadius::same(4), Color32::from_gray(shade));
+        }
+    });
+}
+
+/// Label + value on one line, full-width slider below.
+fn slider(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    show: impl Fn(f32) -> String,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.set_width(width);
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(show(*value)).color(DIM));
+        });
+    });
+    ui.spacing_mut().slider_width = width - 4.0;
+    ui.add(egui::Slider::new(value, range).show_value(false))
+        .changed()
+}
+
+fn pill(ui: &mut egui::Ui, selected: bool, text: &str, width: f32) -> egui::Response {
+    let t = if selected {
+        RichText::new(text).color(Color32::from_gray(18))
+    } else {
+        RichText::new(text)
+    };
+    let b = egui::Button::new(t)
+        .corner_radius(CornerRadius::same(14))
+        .fill(if selected { BRIGHT } else { WIDGET });
+    ui.add_sized([width, 28.0], b)
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).small().color(DIM));
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_meters();
+        self.save_if_due(false);
+        ctx.request_repaint_after(Duration::from_millis(50));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(0)))
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                // Oval drops clip the corners. Header (narrow items) on top,
+                // the controls scroll in the wide middle band, a one-line
+                // footer sits above a generous bottom margin.
+                let width = (full.width() * 0.68).clamp(240.0, 330.0);
+                let top = (full.height() * 0.06).max(14.0);
+                let bottom = (full.height() * 0.10).max(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(top);
+                    ui.set_max_width(width);
+                    self.header(ui, width);
+                    let footer_h = 36.0;
+                    let rest = full.bottom() - ui.cursor().top() - bottom - footer_h;
+                    egui::ScrollArea::vertical()
+                        .max_height(rest.max(80.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.set_max_width(width);
+                                self.controls(ui, width);
+                            });
+                        });
+                    self.footer(ui);
+                });
+            });
+    }
+}
+
+impl App {
+    fn header(&mut self, ui: &mut egui::Ui, width: f32) {
+        ui.label(RichText::new("Safyre Voice").heading().color(BRIGHT));
+        ui.add_space(6.0);
+        if power_button(ui, self.params.enabled).clicked() {
+            self.params.enabled = !self.params.enabled;
+            self.changed();
+        }
+        let status = match (&self.engine, self.params.enabled) {
+            (None, _) => "Not running",
+            (Some(_), true) => "Your voice is live",
+            (Some(_), false) => "Bypass — your own voice",
+        };
+        ui.label(RichText::new(status).color(DIM));
+        ui.add_space(4.0);
+        let pitch = if self.f0_in > 0.0 {
+            format!("{:.0} Hz  →  {:.0} Hz", self.f0_in, self.f0_out)
+        } else {
+            "—  →  —".to_string()
+        };
+        ui.label(
+            RichText::new(pitch)
+                .font(FontId::monospace(17.0))
+                .color(BRIGHT),
+        );
+        ui.add_space(2.0);
+        let mw = width * 0.85;
+        meter(ui, mw, "in", self.meter_in);
+        meter(ui, mw, "out", self.meter_out);
+        ui.add_space(2.0);
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, width: f32) {
+        section(ui, "PRESET");
+        ui.horizontal(|ui| {
+            let pw = ((width - 3.0 * 6.0) / 4.0).min(70.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(((width - (4.0 * pw + 18.0)) / 2.0).max(0.0));
+            for name in PRESETS {
+                if pill(ui, self.params.preset == name, name, pw).clicked() {
+                    self.params.apply_preset(name);
+                    self.changed();
+                }
+            }
+        });
+
+        section(ui, "VOICE");
+        let mut ch = false;
+        ui.horizontal(|ui| {
+            let w: f32 = 2.0 * 104.0 + 8.0;
+            ui.add_space(((width - w) / 2.0).max(0.0));
+            if pill(
+                ui,
+                self.params.pitch_mode == PitchMode::Target,
+                "Target pitch",
+                104.0,
+            )
+            .clicked()
+            {
+                self.params.pitch_mode = PitchMode::Target;
+                ch = true;
+            }
+            if pill(
+                ui,
+                self.params.pitch_mode == PitchMode::Semitones,
+                "Semitones",
+                104.0,
+            )
+            .clicked()
+            {
+                self.params.pitch_mode = PitchMode::Semitones;
+                ch = true;
+            }
+        });
+        let p = &mut self.params;
+        ch |= match p.pitch_mode {
+            PitchMode::Target => slider(ui, width, "Pitch", &mut p.target_hz, 150.0..=260.0, |v| {
+                format!("{v:.0} Hz")
+            }),
+            PitchMode::Semitones => slider(ui, width, "Pitch", &mut p.semitones, 0.0..=14.0, |v| {
+                format!("+{v:.1} st")
+            }),
+        };
+        ch |= slider(ui, width, "Formants", &mut p.formant, 1.0..=1.3, |v| {
+            format!("+{:.0} %", (v - 1.0) * 100.0)
+        });
+        ch |= slider(ui, width, "Melody", &mut p.intonation, 0.0..=0.6, |v| {
+            format!("+{:.0} %", v * 100.0)
+        });
+        ch |= slider(ui, width, "Breath", &mut p.breath, 0.0..=1.0, |v| {
+            format!("{:.0} %", v * 100.0)
+        });
+        ch |= slider(
+            ui,
+            width,
+            "Brightness",
+            &mut p.brightness_db,
+            -3.0..=8.0,
+            |v| format!("{v:+.1} dB"),
+        );
+
+        ui.add_space(4.0);
+        let label = if self.advanced {
+            "Fewer settings"
+        } else {
+            "More settings"
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(label).small()).frame(false))
+            .clicked()
+        {
+            self.advanced = !self.advanced;
+        }
+        if self.advanced {
+            let p = &mut self.params;
+            ch |= slider(ui, width, "Chest", &mut p.body_db, -10.0..=3.0, |v| {
+                format!("{v:+.1} dB")
+            });
+            ch |= slider(ui, width, "De-ess", &mut p.deess, 0.0..=1.0, |v| {
+                format!("{:.0} %", v * 100.0)
+            });
+            ch |= slider(
+                ui,
+                width,
+                "Noise gate",
+                &mut p.gate_db,
+                -80.0..=-30.0,
+                |v| {
+                    if v <= -79.9 {
+                        "off".into()
+                    } else {
+                        format!("{v:.0} dB")
+                    }
+                },
+            );
+            ch |= slider(ui, width, "Output", &mut p.output_db, -12.0..=12.0, |v| {
+                format!("{v:+.1} dB")
+            });
+        }
+        if ch {
+            self.params.preset = "Custom".into();
+            self.changed();
+        }
+
+        section(ui, "DEVICES");
+        self.devices_ui(ui, width);
+
+        section(ui, "IN YOUR APPS");
+        ui.label(
+            RichText::new(format!(
+                "Choose “{SOURCE_DESCRIPTION}” as the microphone\nin Discord, OBS or your browser."
+            ))
+            .small()
+            .color(DIM),
+        );
+        ui.add_space(8.0);
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        if let Some(err) = self.error.clone() {
+            ui.label(RichText::new(err).small().color(BRIGHT));
+            if ui.button("Try again").clicked() {
+                self.start();
+            }
+        } else if let Some(e) = &self.engine {
+            let s = &e.shared;
+            ui.label(
+                RichText::new(format!(
+                    "≈ {:.0} ms  ·  {} frames",
+                    s.latency_ms(),
+                    s.quantum.load(Relaxed)
+                ))
+                .small()
+                .color(DIM),
+            );
+        }
+    }
+
+    fn devices_ui(&mut self, ui: &mut egui::Ui, width: f32) {
+        let mut ch = false;
+        let name_of = |list: &[devices::Device], n: &Option<String>, default: &str| -> String {
+            match n {
+                None => default.to_string(),
+                Some(n) => list
+                    .iter()
+                    .find(|d| &d.name == n)
+                    .map(|d| d.description.clone())
+                    .unwrap_or_else(|| n.clone()),
+            }
+        };
+        let cur = name_of(
+            &self.devices.sources,
+            &self.params.input_device,
+            "Default microphone",
+        );
+        let resp = egui::ComboBox::from_id_salt("input")
+            .width(width - 8.0)
+            .selected_text(cur)
+            .show_ui(ui, |ui| {
+                ch |= ui
+                    .selectable_value(&mut self.params.input_device, None, "Default microphone")
+                    .changed();
+                for d in &self.devices.sources {
+                    ch |= ui
+                        .selectable_value(
+                            &mut self.params.input_device,
+                            Some(d.name.clone()),
+                            &d.description,
+                        )
+                        .changed();
+                }
+            });
+        if resp.response.clicked() {
+            self.devices = devices::list();
+        }
+        if ui
+            .checkbox(&mut self.params.monitor, "Hear myself")
+            .changed()
+        {
+            ch = true;
+        }
+        if self.params.monitor {
+            let cur = name_of(
+                &self.devices.sinks,
+                &self.params.monitor_device,
+                "Default output",
+            );
+            let resp = egui::ComboBox::from_id_salt("monitor")
+                .width(width - 8.0)
+                .selected_text(cur)
+                .show_ui(ui, |ui| {
+                    ch |= ui
+                        .selectable_value(&mut self.params.monitor_device, None, "Default output")
+                        .changed();
+                    for d in &self.devices.sinks {
+                        ch |= ui
+                            .selectable_value(
+                                &mut self.params.monitor_device,
+                                Some(d.name.clone()),
+                                &d.description,
+                            )
+                            .changed();
+                    }
+                });
+            if resp.response.clicked() {
+                self.devices = devices::list();
+            }
+            ch |= slider(
+                ui,
+                width,
+                "Monitor volume",
+                &mut self.params.monitor_db,
+                -40.0..=6.0,
+                |v| format!("{v:+.0} dB"),
+            );
+            ui.label(
+                RichText::new("Use headphones to avoid feedback.")
+                    .small()
+                    .color(DIM),
+            );
+        }
+        if ch {
+            self.changed();
+        }
+    }
+}

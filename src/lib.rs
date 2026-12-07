@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod devices;
 pub mod dsp;
+pub mod gui;
 pub mod params;
 pub mod pw;
 pub mod synth;
