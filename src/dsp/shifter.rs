@@ -240,6 +240,8 @@ fn idx(i: i64) -> usize {
 
 impl Shifter {
     pub fn new(sr: f32) -> Self {
+        let mut tracker = PitchTracker::new(sr);
+        tracker.fast_onset = true;
         Shifter {
             sr,
             inp: vec![0.0; RING],
@@ -249,7 +251,7 @@ impl Shifter {
             n_in: 0,
             n_out: 0,
             next_syn: 0.0,
-            tracker: PitchTracker::new(sr),
+            tracker,
             marks: VecDeque::with_capacity(256),
             last_mark: None,
             last_unvoiced_centre: None,
@@ -905,6 +907,31 @@ mod tests {
         let (_, si) = crate::eval::jitter_shimmer_pct(&x[9600..]);
         let (_, so) = crate::eval::jitter_shimmer_pct(&y[9600..]);
         assert!(so < 0.7 * si, "shimmer in {si} % out {so} %");
+    }
+
+    #[test]
+    fn fast_onset_finds_voicing_earlier() {
+        // ms from the start of a vowel (20 ms fade-in) to the first mark
+        let onset = |f0: f32, fast: bool| -> f32 {
+            let mut x = vec![0.0; 4800];
+            x.extend(synth::vowel(SR, f0, &synth::MALE_A, 0.5, 0.0));
+            let mut s = shifter(7.0, 1.15);
+            s.tracker.fast_onset = fast;
+            let mut out = vec![0.0; 128];
+            for (k, c) in x.chunks(128).enumerate() {
+                s.process(c, &mut out);
+                if s.voiced {
+                    return ((k + 1) * 128 - 4800) as f32 / SR * 1000.0;
+                }
+            }
+            f32::INFINITY
+        };
+        for f0 in [95.0, 120.0, 140.0] {
+            let (fast, slow) = (onset(f0, true), onset(f0, false));
+            assert!(fast <= slow && fast < 34.0, "{f0} Hz: {fast} vs {slow} ms");
+        }
+        // low voices gain most (the plain YIN window is sized for 70 Hz)
+        assert!(onset(95.0, true) <= onset(95.0, false) - 4.0);
     }
 
     #[test]

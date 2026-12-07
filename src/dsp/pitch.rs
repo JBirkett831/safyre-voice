@@ -129,7 +129,17 @@ pub struct PitchTracker {
     pub aperiodicity: f32,
     /// Below this frame RMS the input is treated as unvoiced.
     pub energy_floor: f32,
+    /// Fast voicing onsets (the live shifter turns this on; offline
+    /// analysis keeps the plain 3-frame median): a frame with a very clear
+    /// period (aperiodicity < `FAST_APERIODICITY`) is accepted on its own,
+    /// and while unvoiced a second YIN runs on only the newest
+    /// `FAST_W` + longest-lag samples, so voicing is found ~8 ms earlier.
+    pub fast_onset: bool,
 }
+
+const FAST_APERIODICITY: f32 = 0.1;
+/// Integration window of the onset YIN (decimated samples, 5.3 ms).
+const FAST_W: usize = 64;
 
 pub const HOP: usize = 128;
 
@@ -158,6 +168,7 @@ impl PitchTracker {
             period: None,
             aperiodicity: 1.0,
             energy_floor: 1e-4,
+            fast_onset: false,
         }
     }
 
@@ -240,6 +251,24 @@ impl PitchTracker {
                 }
             }
         };
+        let mut raw = raw;
+        let mut fast = self.fast_onset && raw.is_some() && self.aperiodicity < FAST_APERIODICITY;
+        if self.fast_onset
+            && raw.is_none()
+            && self.period.is_none()
+            && self.filled >= self.ring.len()
+        {
+            let n = self.frame.len();
+            let short = &self.frame[n - (self.tau_max + FAST_W).min(n)..];
+            let rms = (short.iter().map(|v| v * v).sum::<f32>() / short.len() as f32).sqrt();
+            if rms >= self.energy_floor
+                && let Some(r) = yin(short, self.tau_min, self.tau_max, None, &mut self.scratch)
+                && r.aperiodicity < FAST_APERIODICITY
+            {
+                raw = Some(r.tau * DECIM as f32);
+                fast = true;
+            }
+        }
         self.raw = [self.raw[1], self.raw[2], raw];
         // no allocation here: this runs on the audio thread
         let mut voiced = [0.0f32; 3];
@@ -254,6 +283,7 @@ impl PitchTracker {
                 Some(voiced[1])
             }
             2 => Some(self.raw[2].unwrap_or(self.raw[1].unwrap_or(voiced[1]))),
+            1 if fast => self.raw[2],
             _ => None,
         };
     }
