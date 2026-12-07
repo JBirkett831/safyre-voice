@@ -65,7 +65,7 @@ pub fn preset(name: &str) -> Option<Params> {
         low_boost: 1.15,
         grain_periods: 0.75,
         grain_mix: 0.5,
-        intonation: 0.2,
+        intonation: 0.1,
         brightness_db: 3.0,
         body_db: -3.0,
         breath: 0.15,
@@ -151,7 +151,7 @@ impl Params {
         self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.75);
         self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
         self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
-        self.intonation = c(self.intonation, 0.0, 1.0, 0.2);
+        self.intonation = c(self.intonation, 0.0, 1.0, 0.1);
         self.brightness_db = c(self.brightness_db, -6.0, 9.0, 3.0);
         self.body_db = c(self.body_db, -12.0, 6.0, -3.0);
         self.breath = c(self.breath, 0.0, 1.0, 0.15);
