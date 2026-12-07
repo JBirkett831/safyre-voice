@@ -527,12 +527,13 @@ impl Shifter {
             let f0 = self.sr / m.period;
             let beta = self.intonation.ratio(f0);
             let (h_a, h_o, raw_hop) = self.voiced_dims(m.period, beta);
-            let reach = |h_a: f32| if self.warps(h_a) { newest } else { avail } as f32;
-            if m.pos as f32 + h_a > reach(h_a) {
+            // positions in f64: f32 loses whole samples after 2^24 (5.8 min)
+            let reach = |h_a: f32| if self.warps(h_a) { newest } else { avail } as f64;
+            if m.pos as f64 + h_a as f64 > reach(h_a) {
                 continue;
             }
             // stale marks (voicing stopped) are not reused
-            if (m.pos as f32) < avail as f32 - h_a - 2.5 * m.period {
+            if (m.pos as f64) < avail as f64 - (h_a + 2.5 * m.period) as f64 {
                 break;
             }
             let (centre, centre2, mix) = self.pick_marks(ni, h_a, h_o);
@@ -555,7 +556,7 @@ impl Shifter {
             };
             // the smoothed hop can widen the grain (pitch rising fast):
             // it must still be complete, else take an older mark
-            if centre.max(centre2) as f32 + h_a > reach(h_a) {
+            if centre.max(centre2) + h_a as f64 > reach(h_a) {
                 continue;
             }
             return Grain {
@@ -574,7 +575,7 @@ impl Shifter {
         }
         let h_o = UNVOICED_HALF;
         let h_a = h_o * self.alpha;
-        let newest = (avail as f32 - h_a) as f64;
+        let newest = avail as f64 - h_a as f64;
         let centre = match self.last_unvoiced_centre {
             Some(c) => newest.min(c + 1.25 * h_o as f64),
             None => newest,
@@ -853,6 +854,31 @@ mod tests {
             s.process(i, o);
         }
         y
+    }
+
+    #[test]
+    fn grains_stay_complete_after_hours_of_audio() {
+        // positions past 2^24 samples (5.8 min) lose whole samples in f32
+        let off = 1i64 << 31;
+        for spectral in [false, true] {
+            for (a, b) in [(120.0, 240.0), (110.0, 160.0), (160.0, 90.0)] {
+                let mut x = synth::vowel(SR, a, &synth::MALE_A, 0.5, 0.0);
+                x.extend(synth::vowel(SR, b, &synth::MALE_A, 0.5, 0.0));
+                let mut s = shifter(7.0, 1.15);
+                s.spectral = spectral;
+                s.low_boost = 1.15;
+                s.grain_periods = 0.6;
+                s.n_in = off;
+                s.n_out = off;
+                s.next_syn = off as f64;
+                run(&mut s, &x, 128);
+                assert!(
+                    s.max_reach <= 0.0,
+                    "{a}->{b} Hz, spectral {spectral}: read {} samples ahead",
+                    s.max_reach
+                );
+            }
+        }
     }
 
     #[test]
