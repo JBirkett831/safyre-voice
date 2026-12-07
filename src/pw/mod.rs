@@ -193,11 +193,20 @@ unsafe extern "C" fn on_capture(data: *mut c_void) {
         return;
     }
     let _ftz = crate::dsp::DenormalGuard::new();
-    let lib = ctx.lib;
-    let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
-    if b.is_null() {
-        return;
+    let b = unsafe { (ctx.lib.pw_stream_dequeue_buffer)(ctx.stream) };
+    if !b.is_null() {
+        unsafe { capture_buffer(ctx, b) };
     }
+    // trigger even without input: the virtual mic then sends silence
+    // (underrun) instead of leaving its consumers without a cycle
+    if !ctx.trigger.is_null() {
+        unsafe { (ctx.lib.pw_stream_trigger_process)(ctx.trigger) };
+    }
+}
+
+/// Process one dequeued capture buffer and give it back.
+unsafe fn capture_buffer(ctx: &mut CapCtx, b: *mut pw_buffer) {
+    let lib = ctx.lib;
     if let Some(d) = unsafe { plane(b) } {
         let chunk = unsafe { &*d.chunk };
         let max = d.maxsize as usize;
@@ -224,9 +233,6 @@ unsafe extern "C" fn on_capture(data: *mut c_void) {
         ctx.shared.capture_delay.store(t.delay as i32, Relaxed);
     }
     unsafe { (lib.pw_stream_queue_buffer)(ctx.stream, b) };
-    if !ctx.trigger.is_null() {
-        unsafe { (lib.pw_stream_trigger_process)(ctx.trigger) };
-    }
 }
 
 impl CapCtx {
