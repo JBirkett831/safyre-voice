@@ -68,7 +68,8 @@ pointing at this checkout's release binary (`--remove` undoes it).
   out (less roughness).
 * **Colour**: less chest (low shelf), more brightness (high shelf), optional
   aspiration noise that follows the voice envelope, wider intonation,
-  de-esser, a zero-latency limiter, input high-pass and noise gate.
+  de-esser, a zero-latency limiter, input high-pass and noise gate
+  (closes when the level stays below its threshold for a second).
 
 See `docs/design.md` for details and `docs/results.md` for measurements.
 

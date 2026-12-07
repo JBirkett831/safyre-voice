@@ -92,8 +92,10 @@ Fixed mode: `out = ref + semitones + (1+expand)(log f0 − ref)`.
 ### Noise gate
 Before the shifter: opens when the input envelope (2 ms / 50 ms) crosses
 the threshold (default −60 dBFS), closes after it has stayed 12 dB below
-the threshold for 200 ms, or after 1 s without crossing the threshold (a
-steady background between the two levels), 80 ms release. Tuned on the corpus with
+the threshold for 200 ms, or once the level has not reached the threshold
+for 1 s (so a steady background between the two levels cannot hold it
+open; speech must cross the threshold at least once a second to keep it
+open), 80 ms release. Tuned on the corpus with
 simulated laptop-mic rooms (`--eval --room`): the wide hysteresis and
 long hold keep soft word endings and reverb tails.
 
