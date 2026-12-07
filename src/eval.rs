@@ -1,0 +1,927 @@
+//! Objective "how female and how natural" evaluation on real speech.
+//!
+//! `--eval CORPUS` (layout from `scripts/fetch-corpus.sh`): trains a small
+//! gender classifier (diagonal GMMs on MFCC, with and without log F0) on the
+//! `train/` speakers, then reports per group — real male, real female and
+//! converted male (the `test/male` files through the voice chain) — pitch,
+//! formants, spectral tilt, HNR, jitter/shimmer, % of voiced frames judged
+//! female, and artefact measures (short broadband ticks, ticks at voicing
+//! edges, period-doubling / subharmonic energy, HF above the input band).
+//!
+//! All measures run at 16 kHz (the corpus bandwidth) except F0 tracking,
+//! jitter/shimmer and the >10 kHz artefact energy, which use 48 kHz.
+
+use crate::analysis::{self, percentile, rms};
+use crate::dsp::chain::process_offline;
+use crate::dsp::filters::{Biquad, lin_to_db};
+use crate::dsp::pitch;
+use crate::params::Params;
+use crate::wav;
+use std::path::{Path, PathBuf};
+
+const SR: f32 = 48000.0;
+const SR16: f32 = 16000.0;
+const WIN: usize = 640; // 40 ms at 16 kHz
+const HOP16: usize = 160; // 10 ms
+const NFFT: usize = 1024;
+const NMEL: usize = 26;
+const NCEP: usize = 12;
+/// Feature vector: MFCC c1..c12 then log F0.
+pub const NFEAT: usize = NCEP + 1;
+/// Lookback of the streaming tracker: its estimate at index i describes the
+/// window ending at (i+1)*HOP, i.e. centred ~690 samples earlier.
+const TRACK_LAG: usize = 690;
+
+// ---------------------------------------------------------------- FFT
+
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -2.0 * std::f32::consts::PI / len as f32;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (s, c) = (ang * k as f32).sin_cos();
+                let a = start + k;
+                let b = a + len / 2;
+                let tr = re[b] * c - im[b] * s;
+                let ti = re[b] * s + im[b] * c;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+fn power_spectrum(frame: &[f32], window: &[f32]) -> Vec<f32> {
+    let mut re = vec![0.0f32; NFFT];
+    let mut im = vec![0.0f32; NFFT];
+    for (i, (x, w)) in frame.iter().zip(window).enumerate() {
+        re[i] = x * w;
+    }
+    fft(&mut re, &mut im);
+    (0..=NFFT / 2)
+        .map(|k| re[k] * re[k] + im[k] * im[k])
+        .collect()
+}
+
+fn mel(f: f32) -> f32 {
+    2595.0 * (1.0 + f / 700.0).log10()
+}
+
+fn mel_inv(m: f32) -> f32 {
+    700.0 * (10f32.powf(m / 2595.0) - 1.0)
+}
+
+/// Triangular mel filters (80–7600 Hz) as (first bin, weights).
+fn mel_bank() -> Vec<(usize, Vec<f32>)> {
+    let (lo, hi) = (mel(80.0), mel(7600.0));
+    let edges: Vec<f32> = (0..NMEL + 2)
+        .map(|i| mel_inv(lo + (hi - lo) * i as f32 / (NMEL + 1) as f32) * NFFT as f32 / SR16)
+        .collect();
+    (0..NMEL)
+        .map(|m| {
+            let (a, b, c) = (edges[m], edges[m + 1], edges[m + 2]);
+            let first = a.ceil() as usize;
+            let last = c.floor() as usize;
+            let w = (first..=last)
+                .map(|k| {
+                    let k = k as f32;
+                    if k <= b {
+                        (k - a) / (b - a)
+                    } else {
+                        (c - k) / (c - b)
+                    }
+                    .max(0.0)
+                })
+                .collect();
+            (first, w)
+        })
+        .collect()
+}
+
+fn mfcc(ps: &[f32], bank: &[(usize, Vec<f32>)]) -> [f32; NCEP] {
+    let logs: Vec<f32> = bank
+        .iter()
+        .map(|(first, w)| {
+            let e: f32 = w.iter().enumerate().map(|(i, wv)| wv * ps[first + i]).sum();
+            (e + 1e-10).ln()
+        })
+        .collect();
+    let mut c = [0.0f32; NCEP];
+    for (q, cv) in c.iter_mut().enumerate() {
+        let q1 = (q + 1) as f32;
+        *cv = logs
+            .iter()
+            .enumerate()
+            .map(|(m, l)| l * (std::f32::consts::PI * q1 * (m as f32 + 0.5) / NMEL as f32).cos())
+            .sum::<f32>()
+            * (2.0 / NMEL as f32).sqrt();
+    }
+    c
+}
+
+// ---------------------------------------------------------- per file
+
+/// Everything measured on one file; groups pool these.
+#[derive(Default, Clone)]
+pub struct FileStats {
+    pub name: String,
+    pub f0s: Vec<f32>,
+    pub formants: Vec<[f32; 3]>,
+    ltas: Vec<f64>,
+    ltas_n: usize,
+    pub hnr: Vec<f32>,
+    /// r(2T) − r(T) per voiced frame (> 0 means period doubling).
+    pub doubling: Vec<f32>,
+    /// Subharmonic-to-harmonic energy ratio (dB) per voiced frame.
+    pub shr: Vec<f32>,
+    jit: (f64, f64, usize),
+    shim: (f64, f64, usize),
+    pub feats: Vec<[f32; NFEAT]>,
+    /// Positive log-spectral flux (dB) between consecutive voiced frames.
+    pub flux: Vec<f32>,
+    pub ticks: usize,
+    /// 1 ms frame index (16 kHz) of every tick.
+    pub tick_pos: Vec<usize>,
+    pub edge_ticks: usize,
+    pub edges: usize,
+    pub active_s: f32,
+    /// Energy above 12 kHz relative to total (dB); the corpus input has none.
+    pub hf_db: f32,
+}
+
+fn ncc(x: &[f32], a: usize, b: usize, n: usize) -> f32 {
+    let (mut ab, mut aa, mut bb) = (0.0f32, 0.0f32, 0.0f32);
+    for k in 0..n {
+        let (u, v) = (x[a + k], x[b + k]);
+        ab += u * v;
+        aa += u * u;
+        bb += v * v;
+    }
+    ab / (aa * bb).sqrt().max(1e-12)
+}
+
+/// Best normalised correlation of the frame at `start` (length n) with
+/// itself shifted by a lag within ±5 % of `lag`.
+fn best_r(x: &[f32], start: usize, n: usize, lag: f32) -> Option<f32> {
+    let lo = (lag * 0.95).floor() as usize;
+    let hi = (lag * 1.05).ceil() as usize;
+    if start + hi + n > x.len() || lo < 2 {
+        return None;
+    }
+    (lo..=hi)
+        .map(|l| ncc(x, start, start + l, n))
+        .reduce(f32::max)
+}
+
+/// Cycle-by-cycle periods and amplitudes inside voiced runs (48 kHz) for
+/// local jitter and shimmer.
+fn jitter_shimmer(x: &[f32], track: &[Option<f32>]) -> ((f64, f64, usize), (f64, f64, usize)) {
+    let mut lp = [
+        Biquad::lowpass(SR, 2000.0, 0.54),
+        Biquad::lowpass(SR, 2000.0, 1.31),
+    ];
+    let y: Vec<f32> = x
+        .iter()
+        .map(|&s| lp.iter_mut().fold(s, |a, f| f.process(a)))
+        .collect();
+    let f0_at = |pos: usize| -> Option<f32> {
+        let i = (pos + TRACK_LAG) / pitch::HOP;
+        track.get(i).copied().flatten()
+    };
+    let (mut jd, mut jt, mut jn) = (0.0f64, 0.0f64, 0usize);
+    let (mut sd, mut sa, mut sn) = (0.0f64, 0.0f64, 0usize);
+    let mut pos = 0usize;
+    let mut prev: Option<(f32, f32)> = None;
+    while pos + 2000 < y.len() {
+        let Some(f0) = f0_at(pos) else {
+            prev = None;
+            pos += pitch::HOP;
+            continue;
+        };
+        let t = SR / f0;
+        let half = (t / 2.0) as usize;
+        if pos < half {
+            pos += pitch::HOP;
+            continue;
+        }
+        let a = pos - half;
+        let lo = (t * 0.85) as usize;
+        let hi = (t * 1.15) as usize;
+        if a + hi + 2 * half + 2 >= y.len() {
+            break;
+        }
+        let rs: Vec<f32> = (lo - 1..=hi + 1)
+            .map(|l| ncc(&y, a, a + l, 2 * half))
+            .collect();
+        let mut bi = 1;
+        for i in 1..rs.len() - 1 {
+            if rs[i] > rs[bi] {
+                bi = i;
+            }
+        }
+        if rs[bi] < 0.7 {
+            prev = None;
+            pos += half;
+            continue;
+        }
+        let (l, c, r) = (rs[bi - 1], rs[bi], rs[bi + 1]);
+        let den = l - 2.0 * c + r;
+        let d = if den.abs() > 1e-9 {
+            (0.5 * (l - r) / den).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let period = (lo - 1 + bi) as f32 + d;
+        let amp = rms(&y[a..a + 2 * half]);
+        if let Some((pp, pa)) = prev {
+            jd += (period - pp).abs() as f64;
+            jt += period as f64;
+            jn += 1;
+            sd += (amp - pa).abs() as f64;
+            sa += amp as f64;
+            sn += 1;
+        }
+        prev = Some((period, amp));
+        pos += (lo - 1 + bi).max(1);
+    }
+    ((jd, jt, jn), (sd, sa, sn))
+}
+
+/// Short broadband ticks: 1 ms frames of the >2 kHz band that stand 8 dB
+/// above every frame 3–12 ms before and after (so glottal pulses, which
+/// repeat within 12 ms, and plosive bursts, which last longer, do not
+/// count) and are within 45 dB of the file's loudest frame. Returns the
+/// tick frame indices.
+fn ticks(x16: &[f32]) -> Vec<usize> {
+    let mut hp = [
+        Biquad::highpass(SR16, 2000.0, 0.54),
+        Biquad::highpass(SR16, 2000.0, 1.31),
+    ];
+    let h: Vec<f32> = x16
+        .iter()
+        .map(|&s| hp.iter_mut().fold(s, |a, f| f.process(a)))
+        .collect();
+    let e: Vec<f32> = h.chunks(16).map(|c| lin_to_db(rms(c))).collect();
+    let loudest = e.iter().cloned().fold(-200.0, f32::max);
+    let mut out = vec![];
+    for i in 12..e.len().saturating_sub(12) {
+        if e[i] < loudest - 45.0 {
+            continue;
+        }
+        let around = e[i - 12..=i - 3]
+            .iter()
+            .chain(&e[i + 3..=i + 12])
+            .cloned()
+            .fold(-200.0, f32::max);
+        if e[i] > around + 8.0 && e[i] >= e[i - 1] && e[i] >= e[i + 1] {
+            out.push(i);
+        }
+    }
+    out
+}
+
+pub fn analyze(name: &str, x: &[f32]) -> FileStats {
+    let mut st = FileStats {
+        name: name.into(),
+        ltas: vec![0.0; NFFT / 2 + 1],
+        ..Default::default()
+    };
+    let track = pitch::track(SR, x);
+    st.f0s = track.iter().flatten().copied().collect();
+    st.formants = analysis::formant_frames(SR, x);
+    (st.jit, st.shim) = jitter_shimmer(x, &track);
+    st.hf_db = analysis::hf_ratio_db(SR, x, 12000.0);
+
+    let x16 = wav::resample(x, SR as u32, SR16 as u32);
+    let window: Vec<f32> = (0..WIN)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WIN as f32).cos())
+        .collect();
+    let bank = mel_bank();
+    let n_frames = x16.len().saturating_sub(WIN) / HOP16;
+    let levels: Vec<f32> = (0..n_frames)
+        .map(|f| rms(&x16[f * HOP16..f * HOP16 + WIN]))
+        .collect();
+    let loudest = levels.iter().cloned().fold(0.0, f32::max);
+    let active_floor = loudest * 10f32.powf(-35.0 / 20.0);
+    let f0_at16 = |c16: usize| -> Option<f32> {
+        let i = (c16 * 3 + TRACK_LAG) / pitch::HOP;
+        track.get(i).copied().flatten()
+    };
+    let mut prev_log: Option<Vec<f32>> = None;
+    let mut active = 0usize;
+    for (f, &level) in levels.iter().enumerate() {
+        let start = f * HOP16;
+        let centre = start + WIN / 2;
+        if level < active_floor {
+            prev_log = None;
+            continue;
+        }
+        active += 1;
+        let Some(f0) = f0_at16(centre) else {
+            prev_log = None;
+            continue;
+        };
+        let ps = power_spectrum(&x16[start..start + WIN], &window);
+        for (a, p) in st.ltas.iter_mut().zip(&ps) {
+            *a += *p as f64;
+        }
+        st.ltas_n += 1;
+        let c = mfcc(&ps, &bank);
+        let mut feat = [0.0f32; NFEAT];
+        feat[..NCEP].copy_from_slice(&c);
+        feat[NCEP] = f0.ln();
+        st.feats.push(feat);
+        // flux on the mel log energies' parent spectrum (0.1–8 kHz)
+        let lg: Vec<f32> = ps.iter().map(|p| 10.0 * (p + 1e-10).log10()).collect();
+        if let Some(pl) = &prev_log {
+            let k0 = 100 * NFFT / SR16 as usize;
+            let fl: f32 = lg[k0..]
+                .iter()
+                .zip(&pl[k0..])
+                .map(|(a, b)| (a - b).max(0.0))
+                .sum::<f32>()
+                / (lg.len() - k0) as f32;
+            st.flux.push(fl);
+        }
+        prev_log = Some(lg);
+        // HNR and period doubling from normalised autocorrelation
+        let lag = SR16 / f0;
+        let n = WIN - (2.2 * lag) as usize;
+        if n > 100
+            && let (Some(r1), Some(r2)) = (
+                best_r(&x16, start, n, lag),
+                best_r(&x16, start, n, 2.0 * lag),
+            )
+        {
+            let r = r1.clamp(1e-3, 0.999);
+            st.hnr.push(10.0 * (r / (1.0 - r)).log10());
+            st.doubling.push(r2 - r1);
+        }
+        // subharmonic-to-harmonic ratio, harmonics 1..8 below 4 kHz
+        let bin = |f: f32| -> f32 {
+            let k = (f * NFFT as f32 / SR16).round() as usize;
+            ps[k.saturating_sub(1)..=(k + 1).min(NFFT / 2)]
+                .iter()
+                .cloned()
+                .fold(0.0, f32::max)
+        };
+        let (mut h, mut s) = (0.0f32, 0.0f32);
+        for k in 1..=8 {
+            let fk = k as f32 * f0;
+            if fk + f0 > 4000.0 {
+                break;
+            }
+            h += bin(fk);
+            s += bin(fk + 0.5 * f0);
+        }
+        if h > 0.0 {
+            st.shr.push(10.0 * ((s + 1e-12) / h).log10());
+        }
+    }
+    st.active_s = active as f32 * HOP16 as f32 / SR16;
+    // ticks, and ticks within 30 ms of a voicing transition
+    let tk = ticks(&x16);
+    let mut edge_pos = vec![];
+    for i in 1..track.len() {
+        if track[i].is_some() != track[i - 1].is_some() {
+            let p48 = (i * pitch::HOP).saturating_sub(TRACK_LAG);
+            edge_pos.push(p48 / 3 / 16); // 1 ms frames at 16 kHz
+        }
+    }
+    st.edges = edge_pos.len();
+    st.ticks = tk.len();
+    st.tick_pos = tk.clone();
+    st.edge_ticks = tk
+        .iter()
+        .filter(|&&t| edge_pos.iter().any(|&e| t.abs_diff(e) <= 30))
+        .count();
+    st
+}
+
+// ---------------------------------------------------------- classifier
+
+/// Diagonal-covariance Gaussian mixture.
+#[derive(Clone, Debug)]
+pub struct Gmm {
+    w: Vec<f64>,
+    mu: Vec<Vec<f64>>,
+    var: Vec<Vec<f64>>,
+}
+
+impl Gmm {
+    fn log_pdf_parts(&self, x: &[f64], out: &mut [f64]) -> f64 {
+        let d = x.len() as f64;
+        for (k, o) in out.iter_mut().enumerate() {
+            let mut q = 0.0;
+            let mut ld = 0.0;
+            for ((xi, m), v) in x.iter().zip(&self.mu[k]).zip(&self.var[k]) {
+                q += (xi - m).powi(2) / v;
+                ld += v.ln();
+            }
+            *o = self.w[k].ln() - 0.5 * (q + ld + d * (2.0 * std::f64::consts::PI).ln());
+        }
+        let m = out.iter().cloned().fold(f64::MIN, f64::max);
+        m + out.iter().map(|v| (v - m).exp()).sum::<f64>().ln()
+    }
+
+    pub fn log_likelihood(&self, x: &[f64]) -> f64 {
+        let mut parts = vec![0.0; self.w.len()];
+        self.log_pdf_parts(x, &mut parts)
+    }
+
+    pub fn train(data: &[Vec<f64>], k: usize, iters: usize) -> Gmm {
+        let d = data[0].len();
+        let n = data.len();
+        // deterministic init: evenly spaced samples, a few k-means passes
+        let mut mu: Vec<Vec<f64>> = (0..k)
+            .map(|i| data[(i * n) / k + n / (2 * k)].clone())
+            .collect();
+        let mut assign = vec![0usize; n];
+        for _ in 0..8 {
+            for (i, x) in data.iter().enumerate() {
+                let dist =
+                    |m: &Vec<f64>| x.iter().zip(m).map(|(a, b)| (a - b).powi(2)).sum::<f64>();
+                assign[i] = (0..k)
+                    .min_by(|&a, &b| dist(&mu[a]).total_cmp(&dist(&mu[b])))
+                    .unwrap();
+            }
+            for (c, m) in mu.iter_mut().enumerate() {
+                let members: Vec<&Vec<f64>> = data
+                    .iter()
+                    .zip(&assign)
+                    .filter(|(_, a)| **a == c)
+                    .map(|(x, _)| x)
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                for j in 0..d {
+                    m[j] = members.iter().map(|x| x[j]).sum::<f64>() / members.len() as f64;
+                }
+            }
+        }
+        let mut g = Gmm {
+            w: vec![1.0 / k as f64; k],
+            mu,
+            var: vec![vec![1.0; d]; k],
+        };
+        let mut resp = vec![vec![0.0f64; k]; n];
+        for _ in 0..iters {
+            for (x, r) in data.iter().zip(resp.iter_mut()) {
+                let tot = g.log_pdf_parts(x, r);
+                for v in r.iter_mut() {
+                    *v = (*v - tot).exp();
+                }
+            }
+            for c in 0..k {
+                let nk: f64 = resp.iter().map(|r| r[c]).sum::<f64>() + 1e-9;
+                g.w[c] = (nk / n as f64).max(1e-6);
+                for j in 0..d {
+                    let m = data
+                        .iter()
+                        .zip(&resp)
+                        .map(|(x, r)| r[c] * x[j])
+                        .sum::<f64>()
+                        / nk;
+                    let v = data
+                        .iter()
+                        .zip(&resp)
+                        .map(|(x, r)| r[c] * (x[j] - m).powi(2))
+                        .sum::<f64>()
+                        / nk;
+                    g.mu[c][j] = m;
+                    g.var[c][j] = v.max(1e-3);
+                }
+            }
+        }
+        g
+    }
+}
+
+/// Male-vs-female classifier on standardised features `dims`.
+pub struct GenderModel {
+    dims: Vec<usize>,
+    mean: Vec<f64>,
+    std: Vec<f64>,
+    male: Gmm,
+    female: Gmm,
+}
+
+impl GenderModel {
+    pub fn train(male: &[[f32; NFEAT]], female: &[[f32; NFEAT]], dims: &[usize]) -> Self {
+        let all: Vec<&[f32; NFEAT]> = male.iter().chain(female).collect();
+        let n = all.len() as f64;
+        let mean: Vec<f64> = dims
+            .iter()
+            .map(|&j| all.iter().map(|f| f[j] as f64).sum::<f64>() / n)
+            .collect();
+        let std: Vec<f64> = dims
+            .iter()
+            .zip(&mean)
+            .map(|(&j, m)| {
+                (all.iter().map(|f| (f[j] as f64 - m).powi(2)).sum::<f64>() / n)
+                    .sqrt()
+                    .max(1e-6)
+            })
+            .collect();
+        let mut gm = GenderModel {
+            dims: dims.to_vec(),
+            mean,
+            std,
+            male: Gmm {
+                w: vec![],
+                mu: vec![],
+                var: vec![],
+            },
+            female: Gmm {
+                w: vec![],
+                mu: vec![],
+                var: vec![],
+            },
+        };
+        let m: Vec<Vec<f64>> = male.iter().map(|f| gm.norm(f)).collect();
+        let f: Vec<Vec<f64>> = female.iter().map(|f| gm.norm(f)).collect();
+        gm.male = Gmm::train(&m, 8, 25);
+        gm.female = Gmm::train(&f, 8, 25);
+        gm
+    }
+
+    fn norm(&self, f: &[f32; NFEAT]) -> Vec<f64> {
+        self.dims
+            .iter()
+            .enumerate()
+            .map(|(i, &j)| (f[j] as f64 - self.mean[i]) / self.std[i])
+            .collect()
+    }
+
+    /// Log-likelihood ratio female vs male (> 0 = female).
+    pub fn llr(&self, f: &[f32; NFEAT]) -> f64 {
+        let x = self.norm(f);
+        self.female.log_likelihood(&x) - self.male.log_likelihood(&x)
+    }
+
+    /// (% of frames female, % of files whose mean LLR is female).
+    pub fn score(&self, files: &[FileStats]) -> (f32, f32) {
+        let (mut fem, mut tot, mut ffem) = (0usize, 0usize, 0usize);
+        for s in files {
+            let l: Vec<f64> = s.feats.iter().map(|f| self.llr(f)).collect();
+            fem += l.iter().filter(|v| **v > 0.0).count();
+            tot += l.len();
+            if !l.is_empty() && l.iter().sum::<f64>() > 0.0 {
+                ffem += 1;
+            }
+        }
+        (
+            100.0 * fem as f32 / tot.max(1) as f32,
+            100.0 * ffem as f32 / files.len().max(1) as f32,
+        )
+    }
+}
+
+// ---------------------------------------------------------- groups
+
+pub struct GroupRow {
+    pub name: String,
+    pub files: usize,
+    pub f0_med: f32,
+    pub f0_iqr_st: f32,
+    pub f1: f32,
+    pub f2: f32,
+    pub f3: f32,
+    pub tilt: f32,
+    pub hnr: f32,
+    pub jitter: f32,
+    pub shimmer: f32,
+    pub fem_full: (f32, f32),
+    pub fem_timbre: (f32, f32),
+    pub flux: f32,
+    pub ticks_per_s: f32,
+    pub edge_ticks: f32,
+    pub doubling: f32,
+    pub shr: f32,
+    pub hf_db: f32,
+    /// Converted only: ticks not present in the input (per second).
+    pub new_ticks: Option<f32>,
+}
+
+fn med(mut v: Vec<f32>) -> f32 {
+    percentile(&mut v, 0.5)
+}
+
+pub fn group_row(
+    name: &str,
+    files: &[FileStats],
+    full: &GenderModel,
+    timbre: &GenderModel,
+) -> GroupRow {
+    let f0s: Vec<f32> = files.iter().flat_map(|s| s.f0s.iter().copied()).collect();
+    let p25 = percentile(&mut f0s.clone(), 0.25);
+    let p75 = percentile(&mut f0s.clone(), 0.75);
+    let fm = |i: usize| {
+        med(files
+            .iter()
+            .flat_map(|s| s.formants.iter().map(move |f| f[i]))
+            .filter(|v| *v > 0.0)
+            .collect())
+    };
+    // LTAS slope in dB/octave, 300 Hz – 5 kHz
+    let mut ltas = vec![0.0f64; NFFT / 2 + 1];
+    let mut n = 0;
+    for s in files {
+        for (a, b) in ltas.iter_mut().zip(&s.ltas) {
+            *a += b;
+        }
+        n += s.ltas_n;
+    }
+    let pts: Vec<(f64, f64)> = (1..ltas.len())
+        .map(|k| {
+            (
+                k as f64 * SR16 as f64 / NFFT as f64,
+                ltas[k] / n.max(1) as f64,
+            )
+        })
+        .filter(|(f, _)| (300.0..=5000.0).contains(f))
+        .map(|(f, p)| (f.log2(), 10.0 * (p + 1e-20).log10()))
+        .collect();
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let sum3 = |f: fn(&FileStats) -> (f64, f64, usize)| {
+        let (d, t) = files.iter().fold((0.0, 0.0), |acc, s| {
+            let v = f(s);
+            (acc.0 + v.0, acc.1 + v.1)
+        });
+        (100.0 * d / t.max(1e-12)) as f32
+    };
+    let active: f32 = files.iter().map(|s| s.active_s).sum();
+    let edges: usize = files.iter().map(|s| s.edges).sum();
+    let doubling: Vec<f32> = files
+        .iter()
+        .flat_map(|s| s.doubling.iter().copied())
+        .collect();
+    GroupRow {
+        name: name.into(),
+        files: files.len(),
+        f0_med: percentile(&mut f0s.clone(), 0.5),
+        f0_iqr_st: 12.0 * (p75 / p25).log2(),
+        f1: fm(0),
+        f2: fm(1),
+        f3: fm(2),
+        tilt: (sxy / sxx) as f32,
+        hnr: med(files.iter().flat_map(|s| s.hnr.iter().copied()).collect()),
+        jitter: sum3(|s| s.jit),
+        shimmer: sum3(|s| s.shim),
+        fem_full: full.score(files),
+        fem_timbre: timbre.score(files),
+        flux: med(files.iter().flat_map(|s| s.flux.iter().copied()).collect()),
+        ticks_per_s: files.iter().map(|s| s.ticks).sum::<usize>() as f32 / active.max(1e-3),
+        edge_ticks: files.iter().map(|s| s.edge_ticks).sum::<usize>() as f32 / edges.max(1) as f32,
+        doubling: 100.0 * doubling.iter().filter(|v| **v > 0.02).count() as f32
+            / doubling.len().max(1) as f32,
+        shr: med(files.iter().flat_map(|s| s.shr.iter().copied()).collect()),
+        hf_db: med(files.iter().map(|s| s.hf_db).collect()),
+        new_ticks: None,
+    }
+}
+
+pub const HEADER: &str = "| group | files | F0 med Hz | F0 IQR st | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | female % (F0+MFCC) frames/utts | female % (MFCC only) frames/utts | flux dB | ticks /s | ticks per voicing edge | doubling % | SHR dB | >12 kHz dB | new ticks /s |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|";
+
+impl GroupRow {
+    pub fn markdown(&self) -> String {
+        format!(
+            "| {} | {} | {:.0} | {:.1} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.2} | {:.1} | {:.0} / {:.0} | {:.0} / {:.0} | {:.2} | {:.2} | {:.3} | {:.1} | {:.1} | {:.0} | {} |",
+            self.name,
+            self.files,
+            self.f0_med,
+            self.f0_iqr_st,
+            self.f1,
+            self.f2,
+            self.f3,
+            self.tilt,
+            self.hnr,
+            self.jitter,
+            self.shimmer,
+            self.fem_full.0,
+            self.fem_full.1,
+            self.fem_timbre.0,
+            self.fem_timbre.1,
+            self.flux,
+            self.ticks_per_s,
+            self.edge_ticks,
+            self.doubling,
+            self.shr,
+            self.hf_db,
+            self.new_ticks.map_or("–".into(), |v| format!("{v:.2}"))
+        )
+    }
+}
+
+// ---------------------------------------------------------- driver
+
+fn wavs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Run `f` over items on a few threads, keeping order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(6);
+    let chunk = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn load_and_analyze(paths: &[PathBuf]) -> Result<Vec<FileStats>, String> {
+    par_map(paths, |p| {
+        let x = wav::read_mono(p, SR as u32)?;
+        Ok(analyze(
+            &p.file_stem().unwrap_or_default().to_string_lossy(),
+            &x,
+        ))
+    })
+    .into_iter()
+    .collect()
+}
+
+pub struct Models {
+    pub full: GenderModel,
+    pub timbre: GenderModel,
+}
+
+pub fn train_models(corpus: &Path) -> Result<Models, String> {
+    let m = load_and_analyze(&wavs(&corpus.join("train/male")))?;
+    let f = load_and_analyze(&wavs(&corpus.join("train/female")))?;
+    if m.is_empty() || f.is_empty() {
+        return Err(format!(
+            "no training files under {}/train",
+            corpus.display()
+        ));
+    }
+    let mf: Vec<[f32; NFEAT]> = m.iter().flat_map(|s| s.feats.iter().copied()).collect();
+    let ff: Vec<[f32; NFEAT]> = f.iter().flat_map(|s| s.feats.iter().copied()).collect();
+    let all: Vec<usize> = (0..NFEAT).collect();
+    let timbre: Vec<usize> = (0..NCEP).collect();
+    Ok(Models {
+        full: GenderModel::train(&mf, &ff, &all),
+        timbre: GenderModel::train(&mf, &ff, &timbre),
+    })
+}
+
+/// Full evaluation: returns the markdown table plus per-speaker lines.
+pub fn run(corpus: &Path, p: &Params, out_dir: Option<&Path>) -> Result<String, String> {
+    let models = train_models(corpus)?;
+    let male_paths = wavs(&corpus.join("test/male"));
+    let female = load_and_analyze(&wavs(&corpus.join("test/female")))?;
+    let male = load_and_analyze(&male_paths)?;
+    if let Some(d) = out_dir {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let conv: Vec<FileStats> = par_map(&male_paths, |path| {
+        let x = wav::read_mono(path, SR as u32)?;
+        let y = process_offline(SR, p, &x, 128);
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if let Some(d) = out_dir {
+            wav::write_mono(&d.join(format!("{name}.wav")), SR as u32, &y)?;
+        }
+        Ok(analyze(&name, &y))
+    })
+    .into_iter()
+    .collect::<Result<_, String>>()?;
+    let mut s = String::new();
+    s.push_str(HEADER);
+    s.push('\n');
+    for (name, g) in [("real male", &male), ("real female", &female)] {
+        s.push_str(&group_row(name, g, &models.full, &models.timbre).markdown());
+        s.push('\n');
+    }
+    let mut row = group_row("converted male", &conv, &models.full, &models.timbre);
+    // output ticks with no input tick 5 ms after to 40 ms before (latency)
+    let new: usize = male
+        .iter()
+        .zip(&conv)
+        .map(|(m, c)| {
+            c.tick_pos
+                .iter()
+                .filter(|&&t| !m.tick_pos.iter().any(|&u| t + 5 >= u && t <= u + 40))
+                .count()
+        })
+        .sum();
+    row.new_ticks = Some(new as f32 / conv.iter().map(|c| c.active_s).sum::<f32>().max(1e-3));
+    s.push_str(&row.markdown());
+    s.push('\n');
+    s.push_str("\nconverted, per speaker: female % frames F0+MFCC / MFCC only, F0 median\n");
+    let mut spk: Vec<String> = conv
+        .iter()
+        .map(|c| c.name.split('_').next().unwrap_or("").to_string())
+        .collect();
+    spk.dedup();
+    for sp in spk {
+        let files: Vec<FileStats> = conv
+            .iter()
+            .filter(|c| c.name.starts_with(&sp))
+            .cloned()
+            .collect();
+        let (a, _) = models.full.score(&files);
+        let (b, _) = models.timbre.score(&files);
+        let f0 = med(files.iter().flat_map(|s| s.f0s.iter().copied()).collect());
+        s.push_str(&format!("  {sp}: {a:.0} / {b:.0}  F0 {f0:.0}\n"));
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth;
+
+    #[test]
+    fn fft_matches_a_sine() {
+        let mut re: Vec<f32> = (0..NFFT)
+            .map(|i| (2.0 * std::f32::consts::PI * 10.0 * i as f32 / NFFT as f32).cos())
+            .collect();
+        let mut im = vec![0.0; NFFT];
+        fft(&mut re, &mut im);
+        let mag: Vec<f32> = re
+            .iter()
+            .zip(&im)
+            .map(|(a, b)| (a * a + b * b).sqrt())
+            .collect();
+        assert!((mag[10] - NFFT as f32 / 2.0).abs() < 1.0);
+        assert!(mag[11] < 1e-2 && mag[200] < 1e-2);
+    }
+
+    #[test]
+    fn gmm_separates_two_clusters() {
+        let mut nz = crate::dsp::noise::Noise::new(3);
+        let mk = |c: f32, nz: &mut crate::dsp::noise::Noise| -> Vec<[f32; NFEAT]> {
+            (0..400)
+                .map(|_| {
+                    let mut f = [0.0; NFEAT];
+                    for v in f.iter_mut() {
+                        *v = c + nz.sample();
+                    }
+                    f
+                })
+                .collect()
+        };
+        let a = mk(0.0, &mut nz);
+        let b = mk(1.0, &mut nz);
+        let dims: Vec<usize> = (0..NFEAT).collect();
+        let g = GenderModel::train(&a, &b, &dims);
+        let fs = FileStats {
+            feats: b.clone(),
+            ..Default::default()
+        };
+        assert!(g.score(&[fs]).0 > 95.0);
+    }
+
+    #[test]
+    fn vowel_measures_are_sane() {
+        let x = synth::vowel(SR, 110.0, &synth::MALE_A, 1.5, 0.0);
+        let s = analyze("v", &x);
+        let f0 = med(s.f0s.clone());
+        assert!((f0 - 110.0).abs() < 1.0);
+        assert!(med(s.hnr.clone()) > 20.0, "{:?}", med(s.hnr.clone()));
+        let jit = 100.0 * s.jit.0 / s.jit.1;
+        assert!(jit < 0.2, "jitter {jit}");
+        assert!(s.ticks == 0, "ticks {:?}", s.tick_pos);
+    }
+}

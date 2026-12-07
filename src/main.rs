@@ -13,6 +13,9 @@ usage:
   safyre-voice --list-devices           PipeWire inputs/outputs (node names)
   safyre-voice --process IN.wav OUT.wav [--preset P] [--block N] [--set key=value]...
   safyre-voice --analyze FILE.wav...    F0, formants, levels, clicks
+  safyre-voice --eval CORPUS [--preset P] [--set key=value]... [--out DIR]
+                                        female/naturalness metrics on real speech
+                                        (corpus from scripts/fetch-corpus.sh)
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
   safyre-voice --bench                  real-time factor of the DSP
   safyre-voice --measure-latency        end-to-end loopback through PipeWire
@@ -98,6 +101,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            Ok(())
+        }
+        "--eval" => {
+            let dir = args.get(1).ok_or(USAGE)?;
+            let p = params_for(args)?;
+            let out = opt(args, "--out");
+            let t = safyre_voice::eval::run(Path::new(dir), &p, out.as_deref().map(Path::new))?;
+            print!("{t}");
             Ok(())
         }
         "--synth" => {

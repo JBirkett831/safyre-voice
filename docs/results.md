@@ -87,3 +87,52 @@ no test nodes left.
 * The Apple built-in mic path end to end, and the "hear myself" monitor by ear.
 * The window was checked in an offscreen meniscus drop (screenshot), not
   clicked by a person.
+
+## Real speech (CMU ARCTIC), objective female/naturalness metrics
+
+Corpus: `scripts/fetch-corpus.sh DIR` (CMU ARCTIC, free licence, not stored
+in the repo). Test: 30 sentences each of 5 male (bdl rms jmk awb ksp) and 2
+female (slt clb) speakers. Gender classifier training: 30 *other* sentences
+of 3 other male (ahw fem rxr) and 4 other female (eey ljm lnh axb) speakers.
+Run: `safyre-voice --eval DIR --preset natural [--set k=v] [--out DIR]`
+(~1 min). Columns:
+
+* F0 median and inter-quartile range (semitones) of the YIN track.
+* F1–F3: medians of per-frame LPC peaks (order 12 at 12 kHz). LPC reads
+  formants toward harmonics at high F0, so compare converted with real
+  female (similar F0), not with real male.
+* tilt: long-term average spectrum slope 300 Hz–5 kHz over voiced frames.
+* HNR: from the normalised autocorrelation at the period lag (40 ms frames).
+* jitter/shimmer: local, cycle by cycle (cross-correlation period marks).
+* female %: diagonal 8-component GMMs (male vs female) on 12 MFCCs plus
+  log F0, and on MFCCs only ("timbre"); % of voiced frames, and % of
+  utterances whose mean log-likelihood ratio is female. On the held-out
+  real test speakers this classifier is right on 86 % (male) / 90 %
+  (female) of frames and 100 % of utterances.
+* flux: median positive log-spectral flux between 10 ms voiced frames.
+* ticks: 1 ms frames of the >2 kHz band ≥ 8 dB above everything 3–12 ms
+  around them (clicks; glottal pulses and plosive bursts don't count);
+  per second of active speech, and per voicing on/off edge. *New ticks*:
+  output ticks with no input tick at the matching time.
+* doubling: % of voiced frames whose correlation at 2T beats T by > 0.02
+  (period doubling / alternating grains). SHR: energy at half-harmonics
+  vs harmonics (1–4 kHz band, dB; at male F0 the 40 ms window leaks, so
+  only converted vs female is meaningful).
+* >12 kHz: energy above 12 kHz (the corpus has none: artefacts/limiter).
+
+### Baseline (82a3c78, Natural preset, quantum-128 blocks)
+
+| group | files | F0 med Hz | F0 IQR st | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | female % (F0+MFCC) frames/utts | female % (MFCC only) frames/utts | flux dB | ticks /s | ticks per voicing edge | doubling % | SHR dB | >12 kHz dB | new ticks /s |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 150 | 115 | 4.0 | 378 | 1825 | 2906 | -8.8 | 12.4 | 2.03 | 8.3 | 14 / 0 | 28 / 10 | 2.25 | 1.71 | 0.073 | 3.0 | -12.4 | -76 | – |
+| real female | 60 | 185 | 2.5 | 554 | 2005 | 3168 | -10.0 | 18.2 | 1.42 | 5.0 | 90 / 100 | 81 / 100 | 2.37 | 0.93 | 0.063 | 0.6 | -31.1 | -75 | – |
+| converted male | 150 | 185 | 3.6 | 435 | 1901 | 3073 | -6.5 | 10.8 | 2.07 | 7.2 | 73 / 100 | 64 / 87 | 2.32 | 0.69 | 0.015 | 1.7 | -21.2 | -58 | 0.16 |
+
+```
+converted, per speaker: female % frames F0+MFCC / MFCC only, F0 median
+  awb: 81 / 76  F0 188
+  bdl: 81 / 74  F0 187
+  jmk: 74 / 64  F0 183
+  ksp: 67 / 49  F0 187
+  rms: 64 / 56  F0 178
+```

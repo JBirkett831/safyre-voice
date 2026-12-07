@@ -204,28 +204,36 @@ fn voiced_frames(sr: f32, x: &[f32]) -> (f32, Vec<Vec<f32>>) {
     (dsr, out)
 }
 
-/// Median F1/F2 over voiced, loud frames (LPC order 12 at 12 kHz).
-pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
+/// Per-frame F1/F2/F3 (0 when not found) over voiced, loud frames (LPC
+/// order 12 at 12 kHz).
+pub fn formant_frames(sr: f32, x: &[f32]) -> Vec<[f32; 3]> {
     let (dsr, frames) = voiced_frames(sr, x);
-    let (mut f1s, mut f2s) = (vec![], vec![]);
+    let mut out = vec![];
     for fr in &frames {
         let pk = lpc_peaks(dsr, fr, 12);
         let mut it = pk.into_iter().filter(|&f| f > 200.0);
         if let Some(f1) = it.next()
             && let Some(f2) = it.find(|&f| f > f1 + 150.0)
         {
-            f1s.push(f1);
-            f2s.push(f2);
+            let f3 = it.find(|&f| f > f2 + 150.0).unwrap_or(0.0);
+            out.push([f1, f2, f3]);
         }
     }
-    if f1s.is_empty() {
+    out
+}
+
+/// Median F1/F2 over voiced, loud frames.
+pub fn formants(sr: f32, x: &[f32]) -> Option<Formants> {
+    let fr = formant_frames(sr, x);
+    if fr.is_empty() {
         return None;
     }
-    let frames = f1s.len();
+    let mut f1s: Vec<f32> = fr.iter().map(|f| f[0]).collect();
+    let mut f2s: Vec<f32> = fr.iter().map(|f| f[1]).collect();
     Some(Formants {
         f1: percentile(&mut f1s, 0.5),
         f2: percentile(&mut f2s, 0.5),
-        frames,
+        frames: fr.len(),
     })
 }
 
