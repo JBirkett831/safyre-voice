@@ -22,6 +22,8 @@ usage:
                                         target and formants per speaker first
   safyre-voice --metrics FILE.wav...    HNR, jitter, shimmer, roughness, ticks per file
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
+  safyre-voice --fetch-model [llvc|llvc_nc]
+                                        download + verify + convert an LLVC checkpoint (default llvc)
   safyre-voice --bench                  real-time factor of the DSP
   safyre-voice --measure-latency        end-to-end loopback through PipeWire
 presets: Natural, Soft, Bright, Subtle";
@@ -70,6 +72,21 @@ fn run(args: &[String]) -> Result<(), String> {
     match first {
         "-h" | "--help" => {
             println!("{USAGE}");
+            Ok(())
+        }
+        "--fetch-model" => {
+            use safyre_voice::neural::fetch;
+            let name = args.get(1).map(String::as_str).unwrap_or("llvc");
+            let mut last = 0;
+            let p = fetch::fetch(name, &mut |n, t| {
+                let pct = (n * 100 / t.max(1)).min(100);
+                if pct != last {
+                    last = pct;
+                    eprint!("\rdownloading {name}: {:.1} MB ({pct}%)", n as f64 / 1e6);
+                }
+            })?;
+            eprintln!();
+            println!("{name}: wrote {}", p.display());
             Ok(())
         }
         "--process" => {

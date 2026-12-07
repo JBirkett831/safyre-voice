@@ -1,5 +1,6 @@
 //! Neural voice conversion.
 
+pub mod fetch;
 pub mod llvc;
 pub mod pth;
 pub mod weights;
