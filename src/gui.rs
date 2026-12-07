@@ -556,17 +556,21 @@ impl App {
 
     fn controls(&mut self, ui: &mut egui::Ui, width: f32) {
         section(ui, "PRESET");
-        ui.horizontal(|ui| {
-            let pw = ((width - 3.0 * 6.0) / 4.0).min(70.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_space(((width - (4.0 * pw + 18.0)) / 2.0).max(0.0));
-            for name in PRESETS {
-                if pill(ui, self.params.preset == name, name, pw).clicked() {
-                    self.params.apply_preset(name);
-                    self.changed();
+        // two centred rows (three + two) so the pills keep their width
+        let pw = ((width - 2.0 * 6.0) / 3.0).min(84.0);
+        for row in PRESETS.chunks(3) {
+            ui.horizontal(|ui| {
+                let n = row.len() as f32;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(((width - (n * pw + (n - 1.0) * 6.0)) / 2.0).max(0.0));
+                for &name in row {
+                    if pill(ui, self.params.preset == name, name, pw).clicked() {
+                        self.params.apply_preset(name);
+                        self.changed();
+                    }
                 }
-            }
-        });
+            });
+        }
 
         section(ui, "VOICE");
         let mut ch = false;

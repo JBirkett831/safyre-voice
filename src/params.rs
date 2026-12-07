@@ -56,7 +56,7 @@ impl Default for Params {
     }
 }
 
-pub const PRESETS: [&str; 4] = ["Natural", "Soft", "Bright", "Subtle"];
+pub const PRESETS: [&str; 5] = ["Natural", "Calm", "Soft", "Bright", "Subtle"];
 
 pub fn preset(name: &str) -> Option<Params> {
     let base = Params {
@@ -85,6 +85,12 @@ pub fn preset(name: &str) -> Option<Params> {
     };
     let p = match name.to_ascii_lowercase().as_str() {
         "natural" => base,
+        // Natural with the speaker's own intonation range (melody 0)
+        "calm" => Params {
+            intonation: 0.0,
+            preset: "Calm".into(),
+            ..base
+        },
         "soft" => Params {
             target_hz: 190.0,
             formant: 1.12,
