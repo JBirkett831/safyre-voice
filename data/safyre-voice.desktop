@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Safyre Voice
+GenericName=Voice Changer
+Comment=Live feminine voice for calls, streams and recordings
+Exec=safyre-voice
+Icon=safyre-voice
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=voice;microphone;pitch;changer;feminine;
+StartupWMClass=safyre-voice

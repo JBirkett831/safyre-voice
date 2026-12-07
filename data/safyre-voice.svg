@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Safyre Voice</title>
+  <ellipse cx="128" cy="128" rx="112" ry="120" fill="#161616"/>
+  <ellipse cx="128" cy="128" rx="104" ry="112" fill="none" stroke="#5a5a5a" stroke-width="3"/>
+  <!-- soft waveform rising from low to high, greyscale -->
+  <path d="M44 150 C 62 150, 66 118, 80 118 S 96 168, 110 168 S 124 92, 140 92 S 156 150, 168 150 S 182 104, 196 104 S 206 128, 214 128"
+        fill="none" stroke="#f2f2f2" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="128" cy="196" r="9" fill="#bdbdbd"/>
+</svg>

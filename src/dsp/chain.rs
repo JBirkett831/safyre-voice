@@ -152,6 +152,9 @@ pub struct Voice {
     hp: [Biquad; 2],
     gate: Gate,
     pub shifter: Shifter,
+    /// Grains read with a window that is not a whole number of input
+    /// periods leak a little DC/sub-F0 energy: removed here.
+    post_hp: Biquad,
     low: Biquad,
     high: Biquad,
     breath: Breath,
@@ -176,6 +179,7 @@ impl Voice {
             ],
             gate: Gate::new(sr),
             shifter: Shifter::new(sr),
+            post_hp: Biquad::highpass(sr, 80.0, 0.707),
             low: Biquad::identity(),
             high: Biquad::identity(),
             breath: Breath {
@@ -255,7 +259,7 @@ impl Voice {
         self.shifter.process(&self.pre[..n], &mut self.shifted[..n]);
         let mut out_peak = 0.0f32;
         for i in 0..n {
-            let mut y = self.shifted[i];
+            let mut y = self.post_hp.process(self.shifted[i]);
             y = self.high.process(self.low.process(y));
             y = self.breath.process(y);
             y = self.deess.process(y);
@@ -321,6 +325,17 @@ mod tests {
             let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
             assert!(dl.abs() < 3.0, "{name}: level {dl}");
         }
+    }
+
+    #[test]
+    fn formant_only_shift_has_no_dc() {
+        let mut p = preset("Natural").unwrap();
+        p.pitch_mode = crate::dsp::intonation::PitchMode::Semitones;
+        p.semitones = 0.0;
+        p.intonation = 0.0;
+        let x = synth::vowel(SR, 110.0, &synth::MALE_AE, 1.0, 1.0);
+        let y = process_offline(SR, &p, &x, 128);
+        assert!(analysis::dc(&y).abs() < 2e-4, "{}", analysis::dc(&y));
     }
 
     #[test]
