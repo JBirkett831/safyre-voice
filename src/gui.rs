@@ -12,14 +12,24 @@ use eframe::egui::{
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_gray(22);
-const PANEL: Color32 = Color32::from_gray(32);
-const WIDGET: Color32 = Color32::from_gray(44);
-const HOVER: Color32 = Color32::from_gray(60);
-const ACTIVE: Color32 = Color32::from_gray(80);
-const TEXT: Color32 = Color32::from_gray(225);
-const DIM: Color32 = Color32::from_gray(140);
-const BRIGHT: Color32 = Color32::from_gray(245);
+// Light greyscale, like the rest of Safyre: near-white page, black text.
+const BG: Color32 = Color32::from_rgb(0xf7, 0xf7, 0xf6);
+const PANEL: Color32 = Color32::from_gray(238);
+const WIDGET: Color32 = Color32::from_gray(226);
+const HOVER: Color32 = Color32::from_gray(212);
+const ACTIVE: Color32 = Color32::from_gray(194);
+const TEXT: Color32 = Color32::from_gray(24);
+const DIM: Color32 = Color32::from_gray(105);
+/// Usable fraction of the window's half-width/height inside a drop's rim.
+const RIM_X: f32 = 0.86;
+const RIM_Y: f32 = 0.91;
+/// Width the title line needs.
+const TITLE_W: f32 = 170.0;
+/// Width of the footer (latency line, messages).
+const FOOTER_W: f32 = 210.0;
+const STRONG: Color32 = Color32::from_gray(8);
+/// Text on a STRONG (black) fill.
+const ON_STRONG: Color32 = Color32::from_gray(250);
 
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
@@ -80,18 +90,18 @@ impl Health {
 }
 
 fn style(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
+    let mut v = egui::Visuals::light();
     v.override_text_color = Some(TEXT);
     v.panel_fill = BG;
     v.window_fill = PANEL;
-    v.extreme_bg_color = Color32::from_gray(16);
+    v.extreme_bg_color = Color32::WHITE;
     v.faint_bg_color = PANEL;
     v.code_bg_color = PANEL;
-    v.hyperlink_color = BRIGHT;
-    v.warn_fg_color = BRIGHT;
-    v.error_fg_color = BRIGHT;
-    v.selection.bg_fill = Color32::from_gray(96);
-    v.selection.stroke = Stroke::new(1.0_f32, BRIGHT);
+    v.hyperlink_color = STRONG;
+    v.warn_fg_color = STRONG;
+    v.error_fg_color = STRONG;
+    v.selection.bg_fill = Color32::from_gray(180);
+    v.selection.stroke = Stroke::new(1.0_f32, STRONG);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(12);
     v.window_stroke = Stroke::new(1.0_f32, WIDGET);
@@ -111,8 +121,8 @@ fn style(ctx: &egui::Context) {
         w.fg_stroke = Stroke::new(1.0_f32, TEXT);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, WIDGET);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, BRIGHT);
-    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, BRIGHT);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, STRONG);
+    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, STRONG);
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         use egui::TextStyle::*;
@@ -286,25 +296,33 @@ fn power_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let c = rect.center();
     let hover = resp.hovered();
     if on {
-        p.circle_filled(c, d / 2.0, if hover { Color32::WHITE } else { BRIGHT });
+        p.circle_filled(
+            c,
+            d / 2.0,
+            if hover {
+                Color32::from_gray(45)
+            } else {
+                STRONG
+            },
+        );
         p.circle_stroke(
             c,
             d / 2.0 - 7.0,
-            Stroke::new(1.5_f32, Color32::from_gray(190)),
+            Stroke::new(1.5_f32, Color32::from_gray(90)),
         );
         p.text(
             c,
             Align2::CENTER_CENTER,
             "On",
             FontId::proportional(22.0),
-            Color32::from_gray(20),
+            ON_STRONG,
         );
     } else {
         p.circle_filled(c, d / 2.0, if hover { HOVER } else { WIDGET });
         p.circle_stroke(
             c,
             d / 2.0 - 7.0,
-            Stroke::new(1.5_f32, Color32::from_gray(90)),
+            Stroke::new(1.5_f32, Color32::from_gray(175)),
         );
         p.text(
             c,
@@ -326,11 +344,11 @@ fn meter(ui: &mut egui::Ui, width: f32, label: &str, value: f32) {
         let w = width - 38.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(38));
+        p.rect_filled(rect, CornerRadius::same(4), WIDGET);
         let mut fill = rect;
         fill.set_width((w * value).max(0.0));
         if value > 0.01 {
-            let shade = if value > 0.95 { 255 } else { 200 };
+            let shade = if value > 0.95 { 0 } else { 70 };
             p.rect_filled(fill, CornerRadius::same(4), Color32::from_gray(shade));
         }
     });
@@ -359,13 +377,13 @@ fn slider(
 
 fn pill(ui: &mut egui::Ui, selected: bool, text: &str, width: f32) -> egui::Response {
     let t = if selected {
-        RichText::new(text).color(Color32::from_gray(18))
+        RichText::new(text).color(ON_STRONG)
     } else {
         RichText::new(text)
     };
     let b = egui::Button::new(t)
         .corner_radius(CornerRadius::same(14))
-        .fill(if selected { BRIGHT } else { WIDGET });
+        .fill(if selected { STRONG } else { WIDGET });
     ui.add_sized([width, 28.0], b)
 }
 
@@ -384,20 +402,24 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                // Oval drops clip the corners. Header (narrow items) on top,
-                // the controls scroll in the wide middle band, a one-line
-                // footer sits above a generous bottom margin.
-                let width = (full.width() * 0.68).clamp(240.0, 330.0);
-                let top = (full.height() * 0.06).max(14.0);
-                let bottom = (full.height() * 0.10).max(16.0);
+                // The window may be shown in an oval drop (worst case an
+                // ellipse inscribed in the window, inside its rim). A row
+                // of width w fits where |y - centre| <= band(w): narrow
+                // header items go high, the wide controls scroll in the
+                // middle, a narrow footer sits just below them.
+                let (a, b) = (full.width() * 0.5 * RIM_X, full.height() * 0.5 * RIM_Y);
+                let cy = full.center().y;
+                let band = |w: f32| b * (1.0 - (w * 0.5 / a).min(1.0).powi(2)).sqrt();
+                let width = (full.width() * 0.62).clamp(220.0, 330.0);
+                let top = cy - band(TITLE_W) + 4.0;
+                let controls_bottom = cy + band(width) - 4.0;
                 ui.vertical_centered(|ui| {
-                    ui.add_space(top);
+                    ui.add_space((top - full.top()).max(8.0));
                     ui.set_max_width(width);
                     self.header(ui, width);
-                    let footer_h = 36.0;
-                    let rest = full.bottom() - ui.cursor().top() - bottom - footer_h;
+                    let rest = controls_bottom - ui.cursor().top();
                     egui::ScrollArea::vertical()
-                        .max_height(rest.max(80.0))
+                        .max_height(rest.max(60.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
@@ -413,7 +435,7 @@ impl eframe::App for App {
 
 impl App {
     fn header(&mut self, ui: &mut egui::Ui, width: f32) {
-        ui.label(RichText::new("Safyre Voice").heading().color(BRIGHT));
+        ui.label(RichText::new("Safyre Voice").heading().color(STRONG));
         ui.add_space(6.0);
         if power_button(ui, self.params.enabled).clicked() {
             self.params.enabled = !self.params.enabled;
@@ -435,7 +457,7 @@ impl App {
         ui.label(
             RichText::new(pitch)
                 .font(FontId::monospace(17.0))
-                .color(BRIGHT),
+                .color(STRONG),
         );
         ui.add_space(2.0);
         let mw = width * 0.85;
@@ -580,6 +602,8 @@ impl App {
 
     fn footer(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+        // the oval narrows quickly below the controls
+        ui.set_max_width(FOOTER_W);
         if let Some(n) = self.notice.clone()
             && ui
                 .add(egui::Label::new(RichText::new(n).small().color(DIM)).sense(Sense::click()))
@@ -589,7 +613,7 @@ impl App {
             self.notice = None;
         }
         if let Some(err) = self.error.clone() {
-            ui.label(RichText::new(err).small().color(BRIGHT));
+            ui.label(RichText::new(err).small().color(STRONG));
             if ui.button("Try again").clicked() {
                 self.health.backoff = BACKOFF_MIN;
                 self.start();
