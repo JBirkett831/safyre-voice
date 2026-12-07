@@ -11,6 +11,8 @@ use std::rc::Rc;
 
 const MAX_PICKLE: usize = 64 << 20;
 const MAX_DIMS: usize = 8;
+/// Container nesting limit (real state dicts are ~4 deep); keeps drop/recursion shallow.
+const MAX_DEPTH: u32 = 64;
 
 pub fn read_pth(path: &Path) -> Result<Vec<Tensor>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -85,7 +87,9 @@ fn read_zip(b: &[u8]) -> Result<HashMap<String, Entry>, String> {
         if end > b.len() {
             return Err(format!("zip entry {name}: truncated"));
         }
-        out.entry(name).or_insert(Entry { start, len: csize });
+        if out.insert(name.clone(), Entry { start, len: csize }).is_some() {
+            return Err(format!("duplicate zip entry {name}"));
+        }
         p = name_end
             .checked_add(elen)
             .and_then(|v| v.checked_add(clen))
@@ -110,9 +114,9 @@ enum V {
     Int(i64),
     Float,
     Str(Rc<str>),
-    Tuple(Rc<Vec<V>>),
-    List(Vec<V>),
-    Dict(Vec<(V, V)>),
+    Tuple(Rc<Vec<V>>, u32),
+    List(Vec<V>, u32),
+    Dict(Vec<(V, V)>, u32),
     Global(Glob),
     Storage(Rc<str>),
     Tensor(Rc<TensorRef>),
@@ -131,9 +135,9 @@ fn kind(v: &V) -> &'static str {
         V::Int(_) => "int",
         V::Float => "float",
         V::Str(_) => "str",
-        V::Tuple(_) => "tuple",
-        V::List(_) => "list",
-        V::Dict(_) => "dict",
+        V::Tuple(..) => "tuple",
+        V::List(..) => "list",
+        V::Dict(..) => "dict",
         V::Global(_) => "global",
         V::Storage(_) => "storage",
         V::Tensor(_) => "tensor",
@@ -166,6 +170,21 @@ impl<'a> Rd<'a> {
     }
 }
 
+fn depth(v: &V) -> u32 {
+    match v {
+        V::Tuple(_, d) | V::List(_, d) | V::Dict(_, d) => *d,
+        _ => 0,
+    }
+}
+
+fn tuple(v: Vec<V>) -> Result<V, String> {
+    let d = 1 + v.iter().map(depth).max().unwrap_or(0);
+    if d > MAX_DEPTH {
+        return Err("pickle nesting too deep".into());
+    }
+    Ok(V::Tuple(Rc::new(v), d))
+}
+
 fn pop(st: &mut Vec<V>) -> Result<V, String> {
     st.pop().ok_or_else(|| "pickle stack underflow".to_string())
 }
@@ -179,17 +198,17 @@ fn to_usize(v: &V) -> Result<usize, String> {
 
 fn int_tuple(v: &V) -> Result<Vec<usize>, String> {
     match v {
-        V::Tuple(t) if t.len() <= MAX_DIMS => t.iter().map(to_usize).collect(),
+        V::Tuple(t, _) if t.len() <= MAX_DIMS => t.iter().map(to_usize).collect(),
         _ => Err("expected a short tuple of integers in pickle".into()),
     }
 }
 
 fn reduce(f: V, args: V) -> Result<V, String> {
-    let V::Tuple(a) = args else {
+    let V::Tuple(a, _) = args else {
         return Err("REDUCE arguments are not a tuple".into());
     };
     match f {
-        V::Global(Glob::OrderedDict) if a.is_empty() => Ok(V::Dict(Vec::new())),
+        V::Global(Glob::OrderedDict) if a.is_empty() => Ok(V::Dict(Vec::new(), 1)),
         V::Global(Glob::Rebuild) if a.len() >= 4 => {
             let V::Storage(key) = &a[0] else {
                 return Err("_rebuild_tensor_v2: first argument is not a storage".into());
@@ -236,7 +255,7 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
     fn put(memo: &mut HashMap<u32, Option<V>>, st: &[V], i: u32) -> Result<(), String> {
         let top = st.last().ok_or("pickle stack underflow")?;
         let e = match top {
-            V::List(_) | V::Dict(_) => None,
+            V::List(..) | V::Dict(..) => None,
             v => Some(v.clone()),
         };
         memo.insert(i, e);
@@ -263,12 +282,12 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
             }
             b'.' => return st.pop().ok_or_else(|| "empty pickle".to_string()),
             b'(' => marks.push(st.len()),
-            b'}' => st.push(V::Dict(Vec::new())),
-            b']' => st.push(V::List(Vec::new())),
-            b')' => st.push(V::Tuple(Rc::new(Vec::new()))),
+            b'}' => st.push(V::Dict(Vec::new(), 1)),
+            b']' => st.push(V::List(Vec::new(), 1)),
+            b')' => st.push(tuple(Vec::new())?),
             b't' => {
                 let v = to_mark(&mut st, &mut marks)?;
-                st.push(V::Tuple(Rc::new(v)));
+                st.push(tuple(v)?);
             }
             0x85..=0x87 => {
                 let n = (op - 0x84) as usize;
@@ -276,7 +295,7 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
                     return Err("pickle stack underflow".into());
                 }
                 let v = st.split_off(st.len() - n);
-                st.push(V::Tuple(Rc::new(v)));
+                st.push(tuple(v)?);
             }
             b's' | b'u' => {
                 let items = if op == b's' {
@@ -289,12 +308,16 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
                 if items.len() % 2 != 0 {
                     return Err("pickle: odd SETITEMS".into());
                 }
-                let Some(V::Dict(d)) = st.last_mut() else {
+                let Some(V::Dict(d, dd)) = st.last_mut() else {
                     return Err("pickle: SETITEM on a non-dict".into());
                 };
                 let mut it = items.into_iter();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                    *dd = (*dd).max(1 + depth(&k).max(depth(&v)));
                     d.push((k, v));
+                }
+                if *dd > MAX_DEPTH {
+                    return Err("pickle nesting too deep".into());
                 }
             }
             b'a' | b'e' => {
@@ -303,14 +326,20 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
                 } else {
                     to_mark(&mut st, &mut marks)?
                 };
-                let Some(V::List(l)) = st.last_mut() else {
+                let Some(V::List(l, ld)) = st.last_mut() else {
                     return Err("pickle: APPEND on a non-list".into());
                 };
+                for x in &items {
+                    *ld = (*ld).max(1 + depth(x));
+                }
+                if *ld > MAX_DEPTH {
+                    return Err("pickle nesting too deep".into());
+                }
                 l.extend(items);
             }
             b'b' => {
                 let _state = pop(&mut st)?;
-                if !matches!(st.last(), Some(V::Dict(_))) {
+                if !matches!(st.last(), Some(V::Dict(..))) {
                     return Err("pickle: BUILD on a non-dict".into());
                 }
             }
@@ -332,7 +361,7 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
             }
             b'Q' => {
                 let pid = pop(&mut st)?;
-                let V::Tuple(t) = pid else {
+                let V::Tuple(t, _) = pid else {
                     return Err("pickle: bad persistent id".into());
                 };
                 match &t[..] {
@@ -396,18 +425,35 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
         return Err("data.pkl too large".into());
     }
     let top = run_pickle(&b[e.start..e.start + e.len])?;
-    let V::Dict(top) = top else {
+    let V::Dict(top, _) = top else {
         return Err(format!("checkpoint top level is a {}, not a dict", kind(&top)));
     };
-    let model = top
+    let mut models = top
         .into_iter()
-        .find(|(k, _)| matches!(k, V::Str(s) if &**s == "model"))
-        .map(|(_, v)| v)
-        .ok_or("checkpoint has no \"model\" entry")?;
-    let V::Dict(model) = model else {
+        .filter(|(k, _)| matches!(k, V::Str(s) if &**s == "model"))
+        .map(|(_, v)| v);
+    let model = models.next().ok_or("checkpoint has no \"model\" entry")?;
+    if models.next().is_some() {
+        return Err("checkpoint has duplicate \"model\" entries".into());
+    }
+    let V::Dict(model, _) = model else {
         return Err(format!("\"model\" is a {}, not a dict", kind(&model)));
     };
-    let mut out = Vec::with_capacity(model.len());
+    if let Some(bo) = zip.get(&format!("{prefix}byteorder")) {
+        if &b[bo.start..bo.start + bo.len] != b"little" {
+            return Err("checkpoint byteorder is not little-endian".into());
+        }
+    }
+    // Hostile pickles can reference one big storage many times; never emit more
+    // floats than the archive itself could hold.
+    let data_dir = format!("{prefix}data/");
+    let mut budget = zip
+        .iter()
+        .filter(|(n, _)| n.starts_with(&data_dir))
+        .map(|(_, e)| e.len / 4)
+        .sum::<usize>();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(model.len().min(4096));
     for (k, v) in model {
         let V::Str(name) = k else {
             return Err("state dict key is not a string".into());
@@ -415,6 +461,9 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
         let V::Tensor(t) = v else {
             return Err(format!("{name}: a {}, not a tensor", kind(&v)));
         };
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate tensor name {name}"));
+        }
         let n: usize = t.shape.iter().product(); // checked at build time
         let sname = format!("{prefix}data/{}", t.key);
         let se = zip.get(&sname).ok_or_else(|| format!("{name}: missing storage {sname}"))?;
@@ -424,6 +473,7 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
             .checked_add(n)
             .and_then(|x| x.checked_mul(4))
             .ok_or("tensor size overflow")?;
+        budget = budget.checked_sub(n).ok_or("tensors exceed the archive's total size")?;
         if hi > se.len {
             return Err(format!("{name}: storage {sname} too small"));
         }
@@ -541,6 +591,64 @@ mod tests {
         let e = with_pkl(b"\x80\x02ios\nsystem\n.").unwrap_err();
         assert!(e.contains("opcode"), "{e}");
         assert!(with_pkl(b"\x80\x02\x88.").is_err()); // NEWTRUE not whitelisted
+    }
+
+    #[test]
+    fn deep_nesting_errors_not_aborts() {
+        let mut p = b"\x80\x02)".to_vec();
+        p.extend(std::iter::repeat_n(0x85u8, 1_000_000));
+        p.push(b'.');
+        assert!(with_pkl(&p).unwrap_err().contains("deep"));
+        let mut l = b"\x80\x02".to_vec();
+        for _ in 0..100_000 {
+            l.extend(b"]"); // stack of lists
+        }
+        for _ in 0..100_000 {
+            l.extend(b"a"); // append top onto the one below: nests deeper each time
+        }
+        l.push(b'.');
+        assert!(with_pkl(&l).unwrap_err().contains("deep"));
+    }
+
+    #[test]
+    fn rejects_duplicates_and_floods() {
+        // duplicate tensor name: splice a second ("w", tensor) pair via BINGET-free rebuild
+        let one = tiny_pickle();
+        let mut dup = one.clone();
+        // before the final `u` (SETITEMS): repeat the key + tensor bytes
+        let start = dup.windows(2).position(|w| w == b"X\x01").unwrap();
+        let end = dup.len() - 3; // "RuS" tail: ...tR u s .
+        let pair = dup[start..end].to_vec();
+        dup.splice(end..end, pair);
+        let st = [0u8; 12];
+        let z = zip(&[("x/data.pkl", 0, &dup), ("x/data/0", 0, &st)]);
+        assert!(read_pth_bytes(&z).unwrap_err().contains("duplicate"));
+        // duplicate "model" key
+        let mut p = vec![0x80, 2, b'}', b'('];
+        for _ in 0..2 {
+            p.extend(s("model"));
+            p.push(b'}');
+        }
+        p.extend(b"u.");
+        assert!(with_pkl(&p).unwrap_err().contains("duplicate"));
+        // flood: same tensor under many names via memo, tiny archive
+        let mut p = vec![0x80, 2, b'}'];
+        p.extend(s("model"));
+        p.extend(b"ccollections\nOrderedDict\n)R(");
+        p.extend(s("a"));
+        p.extend(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        p.extend(s("storage"));
+        p.extend(b"ctorch\nFloatStorage\n");
+        p.extend(s("0"));
+        p.extend(s("cpu"));
+        p.extend(b"K\x03tQK\x00K\x03\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtRq\x07");
+        for i in 0..50u8 {
+            p.extend(s(&format!("n{i}")));
+            p.extend(b"h\x07");
+        }
+        p.extend(b"us.");
+        let z = zip(&[("x/data.pkl", 0, &p), ("x/data/0", 0, &[0u8; 12])]);
+        assert!(read_pth_bytes(&z).unwrap_err().contains("exceed"));
     }
 
     #[test]
