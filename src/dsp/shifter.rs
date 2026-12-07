@@ -231,6 +231,9 @@ pub struct Shifter {
     out_period: f32,
     /// Smoothed RMS of the voiced analysis grains, 0 when not voiced.
     level: f32,
+    /// Furthest input read by a grain relative to the newest sample.
+    #[cfg(test)]
+    max_reach: f64,
 }
 
 #[inline]
@@ -271,6 +274,8 @@ impl Shifter {
             kernel: sinc_table(),
             out_period: 0.0,
             level: 0.0,
+            #[cfg(test)]
+            max_reach: f64::MIN,
         }
     }
 
@@ -446,14 +451,23 @@ impl Shifter {
         (h_a, h_o, hop)
     }
 
+    /// Voiced grains of this half-width go through the envelope warp.
+    fn warps(&self, h_a: f32) -> bool {
+        (self.low_boost - 1.0).abs() > 1e-3 && h_a < (WN / 2 - TAPS) as f32
+    }
+
     fn plan_grain(&self) -> Grain {
-        let avail = self.n_in - 3;
+        // newest input a grain may reach: the warp reads whole samples,
+        // the band-limited interpolation TAPS/2 beyond its position
+        let newest = self.n_in - 1;
+        let avail = newest - (TAPS / 2) as i64;
         // newest analysis mark whose grain is complete
         for (ni, m) in self.marks.iter().enumerate().rev() {
             let f0 = self.sr / m.period;
             let beta = self.intonation.ratio(f0);
             let (h_a, h_o, raw_hop) = self.voiced_dims(m.period, beta);
-            if m.pos as f32 + h_a > avail as f32 {
+            let reach = |h_a: f32| if self.warps(h_a) { newest } else { avail } as f32;
+            if m.pos as f32 + h_a > reach(h_a) {
                 continue;
             }
             // stale marks (voicing stopped) are not reused
@@ -478,6 +492,11 @@ impl Shifter {
             } else {
                 (h_a, h_o)
             };
+            // the smoothed hop can widen the grain (pitch rising fast):
+            // it must still be complete, else take an older mark
+            if centre.max(centre2) as f32 + h_a > reach(h_a) {
+                continue;
+            }
             return Grain {
                 centre,
                 centre2,
@@ -574,8 +593,17 @@ impl Shifter {
                 gain *= (self.level / e).clamp(0.5, 2.0);
             }
         }
-        let warped =
-            g.voiced && (self.low_boost - 1.0).abs() > 1e-3 && g.h_a < (WN / 2 - TAPS) as f32;
+        let warped = g.voiced && self.warps(g.h_a);
+        #[cfg(test)]
+        {
+            // the warp reads whole input samples, `interp` TAPS/2 beyond x
+            let reach = if warped {
+                g.centre.max(g.centre2) + g.h_a.floor() as f64
+            } else {
+                g.centre.max(g.centre2) + g.h_a as f64 + (TAPS / 2) as f64
+            };
+            self.max_reach = self.max_reach.max(reach - (self.n_in - 1) as f64);
+        }
         if warped {
             self.warp.build(self.sr, self.alpha, self.low_boost);
             self.warp.grain(
@@ -762,6 +790,31 @@ mod tests {
             s.process(i, o);
         }
         y
+    }
+
+    #[test]
+    fn grains_never_read_past_the_newest_input_on_pitch_steps() {
+        // abrupt pitch rises: the smoothed hop widens the grain after its
+        // completeness check (reviewer repro: 120→240 Hz, 110→160 Hz)
+        for (a, b) in [
+            (120.0, 240.0),
+            (110.0, 160.0),
+            (100.0, 200.0),
+            (160.0, 90.0),
+        ] {
+            for (block, boost) in [(64, 1.15), (128, 1.15), (256, 1.15), (128, 1.0)] {
+                let mut x = synth::vowel(SR, a, &synth::MALE_A, 0.5, 0.0);
+                x.extend(synth::vowel(SR, b, &synth::MALE_A, 0.5, 0.0));
+                let mut s = shifter(7.0, 1.15);
+                s.low_boost = boost;
+                run(&mut s, &x, block);
+                assert!(
+                    s.max_reach <= 0.0,
+                    "{a}->{b} Hz, block {block}, boost {boost}: read {} samples ahead",
+                    s.max_reach
+                );
+            }
+        }
     }
 
     #[test]
