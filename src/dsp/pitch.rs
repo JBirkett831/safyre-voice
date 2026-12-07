@@ -241,12 +241,17 @@ impl PitchTracker {
             }
         };
         self.raw = [self.raw[1], self.raw[2], raw];
-        let voiced: Vec<f32> = self.raw.iter().flatten().copied().collect();
-        self.period = match voiced.len() {
+        // no allocation here: this runs on the audio thread
+        let mut voiced = [0.0f32; 3];
+        let mut nv = 0;
+        for v in self.raw.iter().flatten() {
+            voiced[nv] = *v;
+            nv += 1;
+        }
+        self.period = match nv {
             3 => {
-                let mut v = [voiced[0], voiced[1], voiced[2]];
-                v.sort_by(|a, b| a.total_cmp(b));
-                Some(v[1])
+                voiced.sort_by(|a, b| a.total_cmp(b));
+                Some(voiced[1])
             }
             2 => Some(self.raw[2].unwrap_or(self.raw[1].unwrap_or(voiced[1]))),
             _ => None,
