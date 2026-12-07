@@ -468,6 +468,11 @@ impl Shifter {
     }
 
     fn push_mark(&mut self, pos: i64, period: f32) {
+        // never grow on the audio thread (the old marks are pruned well
+        // before this: RING/4 samples hold < 90 periods at 500 Hz)
+        if self.marks.len() == self.marks.capacity() {
+            self.marks.pop_front();
+        }
         self.marks.push_back(Mark { pos, period });
         self.last_mark = Some(pos);
         let f0 = self.sr / period;
