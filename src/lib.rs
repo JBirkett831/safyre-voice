@@ -1,0 +1,7 @@
+//! Safyre Voice: live male-to-feminine voice changer.
+
+pub mod dsp;
+pub mod synth;
+
+/// Engine sample rate.
+pub const SR: f32 = 48000.0;
