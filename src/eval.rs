@@ -144,6 +144,10 @@ fn mfcc(ps: &[f32], bank: &[(usize, Vec<f32>)]) -> [f32; NCEP] {
 pub struct FileStats {
     pub name: String,
     pub f0s: Vec<f32>,
+    /// F0 track (every `pitch::HOP` samples, None = unvoiced).
+    pub track: Vec<Option<f32>>,
+    /// RMS of 40 ms frames every 10 ms (16 kHz analysis).
+    pub levels: Vec<f32>,
     pub formants: Vec<[f32; 3]>,
     ltas: Vec<f64>,
     ltas_n: usize,
@@ -265,6 +269,15 @@ fn jitter_shimmer(x: &[f32], track: &[Option<f32>]) -> ((f64, f64, usize), (f64,
     ((jd, jt, jn), (sd, sa, sn))
 }
 
+/// Local jitter and shimmer of a whole signal (48 kHz), in %.
+pub fn jitter_shimmer_pct(x: &[f32]) -> (f32, f32) {
+    let ((jd, jt, _), (sd, sa, _)) = jitter_shimmer(x, &pitch::track(SR, x));
+    (
+        (100.0 * jd / jt.max(1e-12)) as f32,
+        (100.0 * sd / sa.max(1e-12)) as f32,
+    )
+}
+
 /// Short broadband ticks: 1 ms frames of the >2 kHz band that stand 8 dB
 /// above every frame 3–12 ms before and after (so glottal pulses, which
 /// repeat within 12 ms, and plosive bursts, which last longer, do not
@@ -306,6 +319,7 @@ pub fn analyze(name: &str, x: &[f32]) -> FileStats {
     };
     let track = pitch::track(SR, x);
     st.f0s = track.iter().flatten().copied().collect();
+    st.track = track.clone();
     st.formants = analysis::formant_frames(SR, x);
     (st.jit, st.shim) = jitter_shimmer(x, &track);
     st.hf_db = analysis::hf_ratio_db(SR, x, 12000.0);
@@ -321,6 +335,7 @@ pub fn analyze(name: &str, x: &[f32]) -> FileStats {
         .collect();
     let loudest = levels.iter().cloned().fold(0.0, f32::max);
     let active_floor = loudest * 10f32.powf(-35.0 / 20.0);
+    st.levels = levels.clone();
     let f0_at16 = |c16: usize| -> Option<f32> {
         let i = (c16 * 3 + TRACK_LAG) / pitch::HOP;
         track.get(i).copied().flatten()
@@ -790,6 +805,126 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     })
 }
 
+/// Simulated room/microphone: the test files are convolved with a
+/// synthetic room impulse response and get pink background noise.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Speech (active level) to noise ratio in dB.
+    pub snr_db: f32,
+    /// Reverberation time in seconds (0 = dry).
+    pub rt60: f32,
+    /// Active speech level in dBFS after the room (None = unchanged).
+    pub level_db: Option<f32>,
+}
+
+/// Synthetic RIR: direct path, then an exponentially decaying, slightly
+/// low-passed noise tail starting 2 ms later, 4 dB below the direct path
+/// in energy (a laptop mic ~0.5 m from the mouth in a small room).
+fn rir(rt60: f32, seed: u32) -> Vec<f32> {
+    let n = (rt60 * 1.2 * SR) as usize + 96;
+    let mut h = vec![0.0f32; n];
+    h[0] = 1.0;
+    let mut nz = crate::dsp::noise::Noise::new(seed);
+    let mut lp = Biquad::lowpass(SR, 5000.0, 0.707);
+    let mut e = 0.0f32;
+    for (i, v) in h.iter_mut().enumerate().skip(96) {
+        let t = (i - 96) as f32 / SR;
+        *v = lp.process(nz.sample()) * (-6.91 * t / rt60).exp();
+        e += *v * *v;
+    }
+    let g = (10f32.powf(-0.4) / e.max(1e-12)).sqrt();
+    for v in h.iter_mut().skip(96) {
+        *v *= g;
+    }
+    h
+}
+
+/// FFT overlap-add convolution.
+fn convolve(x: &[f32], h: &[f32]) -> Vec<f32> {
+    let nfft = (2 * h.len()).next_power_of_two().max(1024);
+    let fft = crate::dsp::fft::Fft::new(nfft);
+    let (mut hr, mut hi) = (vec![0.0f32; nfft], vec![0.0f32; nfft]);
+    hr[..h.len()].copy_from_slice(h);
+    fft.run(&mut hr, &mut hi, false);
+    let block = nfft - h.len();
+    let mut y = vec![0.0f32; x.len() + nfft];
+    let (mut re, mut im) = (vec![0.0f32; nfft], vec![0.0f32; nfft]);
+    for (b, chunk) in x.chunks(block).enumerate() {
+        re.fill(0.0);
+        im.fill(0.0);
+        re[..chunk.len()].copy_from_slice(chunk);
+        fft.run(&mut re, &mut im, false);
+        for k in 0..nfft {
+            let (a, c) = (re[k], im[k]);
+            re[k] = a * hr[k] - c * hi[k];
+            im[k] = a * hi[k] + c * hr[k];
+        }
+        fft.run(&mut re, &mut im, true);
+        for (k, v) in re.iter().enumerate() {
+            y[b * block + k] += v / nfft as f32;
+        }
+    }
+    y.truncate(x.len());
+    y
+}
+
+/// Apply a simulated room to a speech file (level kept).
+pub fn degrade(x: &[f32], room: Room, seed: u32) -> Vec<f32> {
+    let level = analysis::active_level_db(SR, x);
+    let mut y = if room.rt60 > 0.0 {
+        convolve(x, &rir(room.rt60, seed))
+    } else {
+        x.to_vec()
+    };
+    let g = 10f32.powf((level - analysis::active_level_db(SR, &y)) / 20.0);
+    // pink noise (Paul Kellet's economy filter)
+    let mut nz = crate::dsp::noise::Noise::new(seed.wrapping_mul(2654435761) | 1);
+    let (mut b0, mut b1, mut b2) = (0.0f32, 0.0f32, 0.0f32);
+    let pink: Vec<f32> = (0..y.len())
+        .map(|_| {
+            let w = nz.sample();
+            b0 = 0.99765 * b0 + w * 0.099046;
+            b1 = 0.963 * b1 + w * 0.2965164;
+            b2 = 0.57 * b2 + w * 1.0526913;
+            b0 + b1 + b2 + w * 0.1848
+        })
+        .collect();
+    let gn = 10f32.powf((level - room.snr_db) / 20.0) / rms(&pink).max(1e-12);
+    let k = room
+        .level_db
+        .map_or(1.0, |l| 10f32.powf((l - level) / 20.0));
+    for (v, n) in y.iter_mut().zip(&pink) {
+        *v = k * (*v * g + gn * n);
+    }
+    y
+}
+
+fn seed_of(p: &Path) -> u32 {
+    p.to_string_lossy()
+        .bytes()
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+fn read_test(p: &Path, room: Option<Room>) -> Result<Vec<f32>, String> {
+    let x = wav::read_mono(p, SR as u32)?;
+    Ok(match room {
+        Some(r) => degrade(&x, r, seed_of(p)),
+        None => x,
+    })
+}
+
+fn load_test(paths: &[PathBuf], room: Option<Room>) -> Result<Vec<FileStats>, String> {
+    par_map(paths, |p| {
+        let x = read_test(p, room)?;
+        Ok(analyze(
+            &p.file_stem().unwrap_or_default().to_string_lossy(),
+            &x,
+        ))
+    })
+    .into_iter()
+    .collect()
+}
+
 fn load_and_analyze(paths: &[PathBuf]) -> Result<Vec<FileStats>, String> {
     par_map(paths, |p| {
         let x = wav::read_mono(p, SR as u32)?;
@@ -832,16 +967,94 @@ pub fn train_models(corpus: &Path) -> Result<Models, String> {
 }
 
 /// Full evaluation: returns the markdown table plus per-speaker lines.
-pub fn run(corpus: &Path, p: &Params, out_dir: Option<&Path>) -> Result<String, String> {
+/// % of active input frames (within 35 dB of the loudest) whose output,
+/// allowing 0–30 ms of latency, is more than 20 dB quieter: speech the
+/// gate (or anything else) cut.
+/// Also returns the output/input level ratio (dB) over the inactive
+/// (pause) frames: how much background noise the gate removes.
+pub fn dropouts(input: &[FileStats], output: &[FileStats]) -> (f32, f32) {
+    let (mut n, mut lost) = (0usize, 0usize);
+    let (mut pin, mut pout) = (0.0f64, 0.0f64);
+    for (a, b) in input.iter().zip(output) {
+        let loudest = a.levels.iter().cloned().fold(0.0, f32::max);
+        for (i, &l) in a.levels.iter().enumerate() {
+            if l < loudest * 10f32.powf(-35.0 / 20.0) {
+                if let Some(&o) = b.levels.get(i + 1) {
+                    pin += (l * l) as f64;
+                    pout += (o * o) as f64;
+                }
+                continue;
+            }
+            n += 1;
+            let out = b.levels[i.min(b.levels.len())..(i + 4).min(b.levels.len())]
+                .iter()
+                .cloned()
+                .fold(0.0, f32::max);
+            if out < l * 0.1 {
+                lost += 1;
+            }
+        }
+    }
+    (
+        100.0 * lost as f32 / n.max(1) as f32,
+        (10.0 * ((pout + 1e-20) / (pin + 1e-20)).log10()) as f32,
+    )
+}
+
+/// Voicing onsets of the input (runs of at least 20 tracker frames after at
+/// least 4 unvoiced ones) and how the converted output starts there: time
+/// until its F0 is above 1.3× the input F0, and how long it is voiced but
+/// still at (about) the input pitch before that. Medians in ms.
+pub fn onsets(input: &[FileStats], output: &[FileStats]) -> (usize, f32, f32) {
+    let ms = pitch::HOP as f32 / SR * 1000.0;
+    let (mut delays, mut unshifted) = (vec![], vec![]);
+    for (a, b) in input.iter().zip(output) {
+        let (ti, to) = (&a.track, &b.track);
+        for i0 in 4..ti.len().saturating_sub(40) {
+            if ti[i0].is_none() || ti[i0 - 4..i0].iter().any(|v| v.is_some()) {
+                continue;
+            }
+            if ti[i0..i0 + 20].iter().any(|v| v.is_none()) {
+                continue;
+            }
+            let f_in = ti[i0 + 10].unwrap_or(0.0);
+            let mut un = 0usize;
+            let mut found = None;
+            for (j, v) in to.iter().enumerate().skip(i0).take(40) {
+                match v {
+                    Some(f) if *f > 1.3 * f_in => {
+                        found = Some(j - i0);
+                        break;
+                    }
+                    Some(_) => un += 1,
+                    None => {}
+                }
+            }
+            if let Some(d) = found {
+                delays.push(d as f32 * ms);
+                unshifted.push(un as f32 * ms);
+            }
+        }
+    }
+    let n = delays.len();
+    (n, med(delays), med(unshifted))
+}
+
+pub fn run(
+    corpus: &Path,
+    p: &Params,
+    out_dir: Option<&Path>,
+    room: Option<Room>,
+) -> Result<String, String> {
     let models = train_models(corpus)?;
     let male_paths = wavs(&corpus.join("test/male"));
-    let female = load_and_analyze(&wavs(&corpus.join("test/female")))?;
-    let male = load_and_analyze(&male_paths)?;
+    let female = load_test(&wavs(&corpus.join("test/female")), room)?;
+    let male = load_test(&male_paths, room)?;
     if let Some(d) = out_dir {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let conv: Vec<FileStats> = par_map(&male_paths, |path| {
-        let x = wav::read_mono(path, SR as u32)?;
+        let x = read_test(path, room)?;
         let y = process_offline(SR, p, &x, 128);
         let name = path
             .file_stem()
@@ -882,6 +1095,29 @@ pub fn run(corpus: &Path, p: &Params, out_dir: Option<&Path>) -> Result<String, 
     row.new_ticks = Some(new as f32 / conv.iter().map(|c| c.active_s).sum::<f32>().max(1e-3));
     s.push_str(&row.markdown());
     s.push('\n');
+    let (n_on, delay, unshifted) = onsets(&male, &conv);
+    s.push_str(&format!(
+        "\nvoicing onsets: {n_on}; median time from input voicing to shifted output pitch {delay:.1} ms; median voiced-but-unshifted output per onset {unshifted:.1} ms\n"
+    ));
+    let (drop, pause) = dropouts(&male, &conv);
+    s.push_str(&format!(
+        "dropouts (active input frames whose output is >20 dB quieter): {drop:.2} %; pauses out/in {pause:.1} dB\n"
+    ));
+    let eps = |g: &[FileStats]| {
+        g.iter().map(|f| f.edges).sum::<usize>() as f32
+            / g.iter().map(|f| f.active_s).sum::<f32>().max(1e-3)
+    };
+    let vf = |g: &[FileStats]| {
+        let t: usize = g.iter().map(|f| f.track.len()).sum();
+        100.0 * g.iter().map(|f| f.f0s.len()).sum::<usize>() as f32 / t.max(1) as f32
+    };
+    s.push_str(&format!(
+        "voicing: input {:.1} % of frames, {:.2} edges per active s; output {:.1} %, {:.2} edges/s\n",
+        vf(&male),
+        eps(&male),
+        vf(&conv),
+        eps(&conv)
+    ));
     s.push_str("\nconverted, per speaker: female % frames F0+MFCC / MFCC only, F0 median\n");
     let mut spk: Vec<String> = conv
         .iter()

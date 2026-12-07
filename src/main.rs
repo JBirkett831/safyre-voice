@@ -13,9 +13,12 @@ usage:
   safyre-voice --list-devices           PipeWire inputs/outputs (node names)
   safyre-voice --process IN.wav OUT.wav [--preset P] [--block N] [--set key=value]...
   safyre-voice --analyze FILE.wav...    F0, formants, levels, clicks
-  safyre-voice --eval CORPUS [--preset P] [--set key=value]... [--out DIR]
+  safyre-voice --eval CORPUS [--preset P] [--set key=value]... [--out DIR] [--room SNR,RT60[,LEVEL]]
                                         female/naturalness metrics on real speech
-                                        (corpus from scripts/fetch-corpus.sh)
+                                        (corpus from scripts/fetch-corpus.sh); --room
+                                        adds pink noise at SNR dB and a synthetic
+                                        room response with RT60 seconds (speech
+                                        level LEVEL dBFS)
   safyre-voice --metrics FILE.wav...    HNR, jitter, shimmer, roughness, ticks per file
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
   safyre-voice --bench                  real-time factor of the DSP
@@ -108,7 +111,24 @@ fn run(args: &[String]) -> Result<(), String> {
             let dir = args.get(1).ok_or(USAGE)?;
             let p = params_for(args)?;
             let out = opt(args, "--out");
-            let t = safyre_voice::eval::run(Path::new(dir), &p, out.as_deref().map(Path::new))?;
+            let room = opt(args, "--room")
+                .map(|r| -> Result<_, String> {
+                    let v: Vec<f32> = r
+                        .split(',')
+                        .map(|t| t.parse().map_err(|_| "--room SNR_DB,RT60_S[,LEVEL_DBFS]"))
+                        .collect::<Result<_, _>>()?;
+                    if !(2..=3).contains(&v.len()) {
+                        return Err("--room SNR_DB,RT60_S[,LEVEL_DBFS]".into());
+                    }
+                    Ok(safyre_voice::eval::Room {
+                        snr_db: v[0],
+                        rt60: v[1],
+                        level_db: v.get(2).copied(),
+                    })
+                })
+                .transpose()?;
+            let t =
+                safyre_voice::eval::run(Path::new(dir), &p, out.as_deref().map(Path::new), room)?;
             print!("{t}");
             Ok(())
         }
