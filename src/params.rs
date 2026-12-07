@@ -70,7 +70,7 @@ pub fn preset(name: &str) -> Option<Params> {
         body_db: -3.0,
         breath: 0.15,
         deess: 0.4,
-        gate_db: -55.0,
+        gate_db: -60.0,
         output_db: 0.0,
         monitor: false,
         monitor_db: -6.0,
@@ -156,7 +156,7 @@ impl Params {
         self.body_db = c(self.body_db, -12.0, 6.0, -3.0);
         self.breath = c(self.breath, 0.0, 1.0, 0.15);
         self.deess = c(self.deess, 0.0, 1.0, 0.4);
-        self.gate_db = c(self.gate_db, -80.0, -20.0, -55.0);
+        self.gate_db = c(self.gate_db, -80.0, -20.0, -60.0);
         self.output_db = c(self.output_db, -20.0, 12.0, 0.0);
         self.monitor_db = c(self.monitor_db, -40.0, 6.0, -6.0);
         self.quantum = self.quantum.clamp(32, 2048).next_power_of_two();
