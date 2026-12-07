@@ -8,7 +8,7 @@ pub mod resample;
 pub mod weights;
 pub mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The two released LLVC checkpoints (with / without the conv prenet).
 pub const MODEL_NAMES: [&str; 2] = ["llvc", "llvc_nc"];
@@ -29,6 +29,19 @@ pub fn models_dir() -> PathBuf {
 
 pub fn model_path(name: &str) -> PathBuf {
     models_dir().join(format!("{name}.llvc"))
+}
+
+/// Load checkpoint `name` (`<dir>/<name>.llvc`); a missing file says how
+/// to get it.
+pub fn load_model_from(dir: &Path, name: &str) -> Result<llvc::Llvc, String> {
+    let path = dir.join(format!("{name}.llvc"));
+    if !path.exists() {
+        return Err(format!(
+            "neural model {name} not found at {}; download it with `safyre-voice --fetch-model {name}`",
+            path.display()
+        ));
+    }
+    llvc::Llvc::load(&path)
 }
 
 /// Allocation counter for tests: counts allocations made on the calling

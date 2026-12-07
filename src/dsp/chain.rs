@@ -4,6 +4,7 @@
 use super::filters::{Biquad, Envelope, coef, db_to_lin};
 use super::noise::Noise;
 use super::shifter::{MAX_BLOCK, Shifter};
+use crate::neural::path::{NeuralPath, margin_for_quantum};
 use crate::params::Params;
 
 /// Noise gate: opens when the envelope crosses the threshold, closes only
@@ -164,8 +165,11 @@ pub struct Meters {
     pub f0_in: f32,
     pub f0_out: f32,
     pub voiced: bool,
-    /// Algorithmic latency of the shifter in samples.
+    /// Algorithmic latency of the active source (shifter or neural path)
+    /// in samples.
     pub latency: f32,
+    /// Neural output is what's heard (crossfade past half way).
+    pub neural: bool,
 }
 
 pub struct Voice {
@@ -193,6 +197,17 @@ pub struct Voice {
     wet_step: f32,
     pre: Vec<f32>,
     shifted: Vec<f32>,
+    /// Neural source next to the shifter (None = no model attached).
+    neural: Option<NeuralPath>,
+    /// Settings ask for the neural voice.
+    neural_on: bool,
+    /// The neural path is being fed (needs `stop` once we stop feeding).
+    neural_fed: bool,
+    /// Crossfade shifter (0) → neural (1), glides over 20 ms.
+    nmix: f32,
+    /// The shifter was skipped (fully neural) and has been reset.
+    shifter_idle: bool,
+    nbuf: Vec<f32>,
     pub meters: Meters,
 }
 
@@ -240,6 +255,12 @@ impl Voice {
             wet_step: 1.0 / (0.02 * sr),
             pre: vec![0.0; MAX_BLOCK],
             shifted: vec![0.0; MAX_BLOCK],
+            neural: None,
+            neural_on: false,
+            neural_fed: false,
+            nmix: 0.0,
+            shifter_idle: false,
+            nbuf: vec![0.0; MAX_BLOCK],
             meters: Meters::default(),
         };
         v.set_params(p);
@@ -274,6 +295,17 @@ impl Voice {
         };
         self.out_gain_target = db_to_lin(p.output_db);
         self.wet_target = if p.enabled { 1.0 } else { 0.0 };
+        self.neural_on = p.neural;
+    }
+
+    /// Install the neural source (control thread only: drops the old one).
+    /// It is used while the settings have `neural` on and it is `ready()`.
+    /// The new path starts unprimed; the shifter covers until it is.
+    pub fn attach_neural(&mut self, n: NeuralPath) {
+        self.neural = Some(n);
+        self.neural_fed = false;
+        self.nmix = 0.0;
+        self.shifter_idle = false;
     }
 
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
@@ -304,6 +336,13 @@ impl Voice {
         self.deess.env_all.value = 0.0;
         self.limiter.env.value = 0.0;
         self.limiter.gain = 1.0;
+        // the neural path re-primes (shifter covers meanwhile)
+        if let Some(np) = self.neural.as_mut() {
+            np.stop();
+        }
+        self.neural_fed = false;
+        self.nmix = 0.0;
+        self.shifter_idle = false;
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
@@ -321,7 +360,7 @@ impl Voice {
             let y = self.hp[1].process(y);
             self.pre[i] = self.gate.process(y);
         }
-        self.shifter.process(&self.pre[..n], &mut self.shifted[..n]);
+        self.run_sources(n);
         let mut out_peak = 0.0f32;
         let mut bad = false;
         for i in 0..n {
@@ -352,25 +391,94 @@ impl Voice {
             self.reset();
         }
         let s = &self.shifter;
+        let neural = self.nmix > 0.5;
+        let voiced = s.voiced && !neural;
         self.meters = Meters {
             in_peak,
             out_peak,
-            f0_in: if s.voiced { s.last_f0_in } else { 0.0 },
-            f0_out: if s.voiced { s.last_f0_out } else { 0.0 },
-            voiced: s.voiced,
-            latency: s.latency_samples,
+            f0_in: if voiced { s.last_f0_in } else { 0.0 },
+            f0_out: if voiced { s.last_f0_out } else { 0.0 },
+            voiced,
+            latency: match (&self.neural, neural) {
+                (Some(np), true) => np.latency_samples(),
+                _ => s.latency_samples,
+            },
+            neural,
         };
+    }
+
+    /// Fill `shifted[..n]` from `pre[..n]`: the shifter, the neural path,
+    /// or a crossfade of the two. With the neural voice off and faded out
+    /// this is exactly the shifter (no extra arithmetic).
+    fn run_sources(&mut self, n: usize) {
+        let want = self.neural_on && self.neural.as_ref().is_some_and(|p| p.ready());
+        // keep feeding while neural is still audible (fading out)
+        let feed = want || self.nmix > 0.0;
+        let mut primed = false;
+        if let Some(np) = self.neural.as_mut() {
+            if feed {
+                primed = np.process(&self.pre[..n], &mut self.nbuf[..n]);
+                self.neural_fed = true;
+            } else if self.neural_fed {
+                np.stop();
+                self.neural_fed = false;
+            }
+        }
+        // a block that is still priming keeps the shifter
+        let target = if want && primed { 1.0 } else { 0.0 };
+        if self.nmix == 1.0 && target == 1.0 {
+            if !self.shifter_idle {
+                self.shifter.reset();
+                self.shifter_idle = true;
+            }
+            self.shifted[..n].copy_from_slice(&self.nbuf[..n]);
+            return;
+        }
+        self.shifter_idle = false;
+        self.shifter.process(&self.pre[..n], &mut self.shifted[..n]);
+        if self.nmix == 0.0 && target == 0.0 {
+            return;
+        }
+        // same 20 ms glide as the wet mix; lands exactly on 0 / 1
+        let step = self.wet_step;
+        for i in 0..n {
+            let d = target - self.nmix;
+            self.nmix = if d.abs() <= step {
+                target
+            } else {
+                self.nmix + step.copysign(d)
+            };
+            let m = self.nmix;
+            self.shifted[i] = m * self.nbuf[i] + (1.0 - m) * self.shifted[i];
+        }
     }
 }
 
 /// Process a whole buffer offline with a given block size.
-pub fn process_offline(sr: f32, p: &Params, x: &[f32], block: usize) -> Vec<f32> {
+pub fn process_offline(sr: f32, p: &Params, x: &[f32], block: usize) -> Result<Vec<f32>, String> {
+    process_offline_in(sr, p, x, block, &crate::neural::models_dir())
+}
+
+pub fn process_offline_in(
+    sr: f32,
+    p: &Params,
+    x: &[f32],
+    block: usize,
+    models: &std::path::Path,
+) -> Result<Vec<f32>, String> {
     let mut v = Voice::new(sr, p);
+    if p.neural {
+        if sr != 48000.0 {
+            return Err(format!("the neural voice runs at 48 kHz, not {sr} Hz"));
+        }
+        let m = crate::neural::load_model_from(models, &p.neural_model)?;
+        v.attach_neural(NeuralPath::inline(m, margin_for_quantum(block.max(1))));
+    }
     let mut y = vec![0.0; x.len()];
     for (i, o) in x.chunks(block.max(1)).zip(y.chunks_mut(block.max(1))) {
         v.process(i, o);
     }
-    y
+    Ok(y)
 }
 
 #[cfg(test)]
@@ -395,7 +503,7 @@ mod tests {
         }
         for name in PRESETS {
             let p = preset(name).unwrap();
-            let y = process_offline(SR, &p, &x, 128);
+            let y = process_offline(SR, &p, &x, 128).unwrap();
             let f0 = analysis::f0_stats(SR, &y[48000..]).median;
             assert!((165.0..=255.0).contains(&f0), "{name}: F0 {f0}");
             assert!(y.iter().all(|v| v.is_finite() && v.abs() <= CEILING));
@@ -412,7 +520,7 @@ mod tests {
         p.semitones = 0.0;
         p.intonation = 0.0;
         let x = synth::vowel(SR, 110.0, &synth::MALE_AE, 1.0, 1.0);
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         assert!(analysis::dc(&y).abs() < 2e-4, "{}", analysis::dc(&y));
     }
 
@@ -421,7 +529,7 @@ mod tests {
         let p = preset("Natural").unwrap();
         let mut x: Vec<f32> = synth::white(SR, 0.5, 4).iter().map(|v| v * 0.001).collect();
         x.extend(synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0));
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         assert!(analysis::rms(&y[4800..24000]) < 1e-5);
         assert!(analysis::rms(&y[30000..]) > 0.05);
     }
@@ -434,7 +542,7 @@ mod tests {
         let p = preset("Natural").unwrap();
         let mut x = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0);
         x.extend(synth::white(SR, 3.0, 5).iter().map(|v| v * 8e-4));
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         let n = x.len();
         assert!(analysis::rms(&y[n - 48000..]) < 1e-5);
     }
@@ -445,7 +553,7 @@ mod tests {
         p.enabled = false;
         p.brightness_db = 0.0;
         let x = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0);
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         // only the gate's 2 ms attack ramp delays the threshold crossing
         let d = analysis::onset_delay(&x, &y, 0.05).unwrap();
         assert!((0..100).contains(&d), "{d}");
@@ -456,7 +564,7 @@ mod tests {
     fn nan_or_inf_input_does_not_silence_the_output() {
         let p = preset("Natural").unwrap();
         let v = synth::vowel(SR, 110.0, &synth::MALE_A, 1.0, 0.0);
-        let clean = process_offline(SR, &p, &v, 128);
+        let clean = process_offline(SR, &p, &v, 128).unwrap();
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut x = v.clone();
             x[1000] = bad;
@@ -501,7 +609,7 @@ mod tests {
             .iter()
             .map(|v| v * 3.0)
             .collect();
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         assert!(analysis::peak(&y) <= CEILING);
     }
 
@@ -517,9 +625,9 @@ mod tests {
                 .collect()
         };
         p.deess = 0.0;
-        let a = analysis::rms(&process_offline(SR, &p, &hiss, 128)[9600..]);
+        let a = analysis::rms(&process_offline(SR, &p, &hiss, 128).unwrap()[9600..]);
         p.deess = 1.0;
-        let b = analysis::rms(&process_offline(SR, &p, &hiss, 128)[9600..]);
+        let b = analysis::rms(&process_offline(SR, &p, &hiss, 128).unwrap()[9600..]);
         assert!(b < a * 0.7, "{a} {b}");
     }
 }
@@ -548,12 +656,223 @@ mod latency_tests {
                 x.push(if i < 7200 { s * 0.04 } else { s });
             }
         }
-        let y = process_offline(SR, &p, &x, 128);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
         for k in 1..6 {
             let a = &x[k * 24000..(k + 1) * 24000];
             let b = &y[k * 24000..(k + 1) * 24000];
             let d = analysis::onset_delay(a, b, 0.08).unwrap() as f32 / SR * 1000.0;
             assert!((7.0..23.0).contains(&d), "cycle {k}: {d} ms");
         }
+    }
+}
+
+#[cfg(test)]
+mod neural_tests {
+    use super::*;
+    use crate::analysis;
+    use crate::neural::llvc::Llvc;
+    use crate::neural::path::{NeuralPath, margin_for_quantum};
+    use crate::neural::{load_model_from, models_dir};
+    use crate::params::preset;
+    use crate::synth;
+
+    const SR: f32 = 48000.0;
+
+    fn model() -> Option<Llvc> {
+        match load_model_from(&models_dir(), "llvc") {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                None
+            }
+        }
+    }
+
+    /// A male vowel sequence (ARCTIC-like range, ~110 Hz, a little vibrato).
+    fn male_speech(seconds: f32) -> Vec<f32> {
+        let mut x = vec![];
+        let mut k = 0;
+        while (x.len() as f32) < seconds * SR {
+            let (fm, f0) = [
+                (synth::MALE_A, 105.0),
+                (synth::MALE_I, 115.0),
+                (synth::MALE_AE, 110.0),
+                (synth::MALE_U, 120.0),
+            ][k % 4];
+            x.extend(synth::vowel(SR, f0, &fm, 0.5, 0.5));
+            k += 1;
+        }
+        x.truncate((seconds * SR) as usize);
+        x
+    }
+
+    /// Run `x` in `block`-sized calls, calling `ctl(voice, sample_pos)`
+    /// before each block.
+    fn run(
+        v: &mut Voice,
+        x: &[f32],
+        block: usize,
+        mut ctl: impl FnMut(&mut Voice, usize),
+    ) -> Vec<f32> {
+        let mut y = vec![0.0; x.len()];
+        let mut pos = 0;
+        for (i, o) in x.chunks(block).zip(y.chunks_mut(block)) {
+            ctl(v, pos);
+            v.process(i, o);
+            pos += i.len();
+        }
+        y
+    }
+
+    fn max_step(y: &[f32]) -> f32 {
+        y.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn natural_unchanged_with_neural_attached() {
+        let Some(m) = model() else { return };
+        let p = preset("Natural").unwrap();
+        assert!(!p.neural);
+        let x = male_speech(1.5);
+        let mut m = Some(m);
+        for block in [64, 100, 1024] {
+            let mut plain = Voice::new(SR, &p);
+            let mut with = Voice::new(SR, &p);
+            let model = m.take().unwrap_or_else(|| model().unwrap());
+            with.attach_neural(NeuralPath::inline(model, margin_for_quantum(block)));
+            let a = run(&mut plain, &x, block, |_, _| {});
+            let b = run(&mut with, &x, block, |_, _| {});
+            assert!(
+                a.iter().zip(&b).all(|(u, v)| u.to_bits() == v.to_bits()),
+                "block {block} differs"
+            );
+            assert!(!with.meters.neural);
+        }
+    }
+
+    #[test]
+    fn neural_offline_runs() {
+        if model().is_none() {
+            return;
+        }
+        // the shifter set to leave pitch alone: any rise is the model's
+        let mut p = preset("Natural").unwrap();
+        p.pitch_mode = crate::dsp::intonation::PitchMode::Semitones;
+        p.semitones = 0.0;
+        p.intonation = 0.0;
+        p.neural = true;
+        let x = male_speech(3.0);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
+        assert_eq!(y.len(), x.len());
+        assert!(y.iter().all(|v| v.is_finite()));
+        let fi = analysis::f0_stats(SR, &x[SR as usize..]).median;
+        let fo = analysis::f0_stats(SR, &y[SR as usize..]).median;
+        let st = 12.0 * (fo / fi).log2();
+        assert!(st >= 4.0, "F0 {fi} -> {fo} ({st:.1} st)");
+    }
+
+    #[test]
+    fn toggle_is_click_free() {
+        let Some(m) = model() else { return };
+        let mut p = preset("Natural").unwrap();
+        p.gate_db = -80.0;
+        let x = male_speech(3.0);
+        let mut v = Voice::new(SR, &p);
+        v.attach_neural(NeuralPath::inline(m, margin_for_quantum(128)));
+        // block-aligned toggle points
+        let on = 24000 / 128 * 128;
+        let off = 84000 / 128 * 128;
+        let mut seen = false;
+        let y = run(&mut v, &x, 128, |v, pos| {
+            let want = (on..off).contains(&pos);
+            if want != p.neural {
+                if !want {
+                    seen = v.meters.neural;
+                }
+                p.neural = want;
+                v.set_params(&p);
+            }
+        });
+        assert!(seen, "neural output not audible before switching off");
+        assert!(!v.meters.neural);
+        assert!(y.iter().all(|s| s.is_finite()));
+        let s = SR as usize;
+        // steady state: Natural before the toggle, neural well after it,
+        // Natural again well after switching back
+        let steady = max_step(&y[s / 5..on])
+            .max(max_step(&y[on + s / 5..off]))
+            .max(max_step(&y[off + s / 5..]));
+        let around = max_step(&y[on..on + s / 5]).max(max_step(&y[off..off + s / 5]));
+        assert!(
+            around <= 2.0 * steady,
+            "toggle step {around} vs steady {steady}"
+        );
+    }
+
+    #[test]
+    fn rapid_toggle_no_leak() {
+        let Some(m) = model() else { return };
+        let mut p = preset("Natural").unwrap();
+        p.gate_db = -80.0;
+        let x = male_speech(2.0);
+        let mut v = Voice::new(SR, &p);
+        v.attach_neural(NeuralPath::inline(m, margin_for_quantum(128)));
+        let span = (0.05 * SR) as usize;
+        let mut on_blocks = 0;
+        let y = run(&mut v, &x, 96, |v, pos| {
+            on_blocks += v.meters.neural as usize;
+            let want = (pos / span).is_multiple_of(2);
+            if want != p.neural {
+                p.neural = want;
+                v.set_params(&p);
+            }
+        });
+        assert!(y.iter().all(|s| s.is_finite()));
+        let (mut xy, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, (&a, &b)) in x.iter().zip(&y).enumerate() {
+            if (i / span).is_multiple_of(2) {
+                xy += a as f64 * b as f64;
+                xx += a as f64 * a as f64;
+                yy += b as f64 * b as f64;
+            }
+        }
+        assert!(on_blocks > 100, "neural audible in {on_blocks} blocks");
+        let r = xy / (xx * yy).sqrt().max(1e-12);
+        assert!(r.abs() < 0.2, "dry correlation {r}");
+    }
+
+    #[test]
+    fn voice_with_neural_is_allocation_free() {
+        let Some(m) = model() else { return };
+        let mut p = preset("Natural").unwrap();
+        p.neural = true;
+        let x = male_speech(1.0);
+        let mut y = vec![0.0; x.len()];
+        let mut v = Voice::new(SR, &p);
+        v.attach_neural(NeuralPath::inline(m, margin_for_quantum(128)));
+        let before = crate::neural::test_alloc::count();
+        for (k, (i, o)) in x.chunks(128).zip(y.chunks_mut(128)).enumerate() {
+            // on, off (fade out, stop), on again (re-prime)
+            p.neural = !(150..250).contains(&k);
+            v.set_params(&p);
+            v.process(i, o);
+        }
+        assert_eq!(crate::neural::test_alloc::count() - before, 0);
+    }
+
+    #[test]
+    fn missing_model_offline_error() {
+        let dir = std::env::temp_dir().join(format!("sv-nomodel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = preset("Natural").unwrap();
+        p.neural = true;
+        let x = vec![0.0; 4800];
+        let Err(e) = process_offline_in(SR, &p, &x, 128, &dir) else {
+            panic!("a missing model must be an error");
+        };
+        assert!(e.contains("--fetch-model"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

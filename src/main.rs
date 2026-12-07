@@ -121,7 +121,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .transpose()?
                 .unwrap_or(128);
             let x = wav::read_mono(Path::new(i), SR as u32)?;
-            let y = process_offline(SR, &p, &x, block);
+            let y = process_offline(SR, &p, &x, block)?;
             wav::write_mono(Path::new(o), SR as u32, &y)?;
             println!("{} -> {} ({} preset, block {block})", i, o, p.preset);
             Ok(())

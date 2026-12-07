@@ -48,6 +48,10 @@ pub struct Params {
     pub monitor_device: Option<String>,
     /// Requested graph quantum in frames.
     pub quantum: u32,
+    /// Neural voice (LLVC) instead of the shifter.
+    pub neural: bool,
+    /// Neural checkpoint: one of `neural::MODEL_NAMES`.
+    pub neural_model: String,
 }
 
 impl Default for Params {
@@ -82,6 +86,8 @@ pub fn preset(name: &str) -> Option<Params> {
         input_device: None,
         monitor_device: None,
         quantum: 128,
+        neural: false,
+        neural_model: "llvc".into(),
     };
     let p = match name.to_ascii_lowercase().as_str() {
         "natural" => base,
@@ -131,7 +137,8 @@ pub fn preset(name: &str) -> Option<Params> {
 }
 
 impl Params {
-    /// Apply a preset's voice settings, keeping devices, monitor and gate.
+    /// Apply a preset's voice settings, keeping devices, monitor, gate and
+    /// the neural choice.
     pub fn apply_preset(&mut self, name: &str) -> bool {
         let Some(p) = preset(name) else {
             return false;
@@ -145,6 +152,8 @@ impl Params {
             input_device: self.input_device.clone(),
             monitor_device: self.monitor_device.clone(),
             quantum: self.quantum,
+            neural: self.neural,
+            neural_model: self.neural_model.clone(),
             ..p
         };
         true
@@ -170,6 +179,9 @@ impl Params {
         self.output_db = c(self.output_db, -20.0, 12.0, 0.0);
         self.monitor_db = c(self.monitor_db, -40.0, 6.0, -6.0);
         self.quantum = self.quantum.clamp(32, 2048).next_power_of_two();
+        if !crate::neural::MODEL_NAMES.contains(&self.neural_model.as_str()) {
+            self.neural_model = "llvc".into();
+        }
         self
     }
 }
@@ -341,6 +353,48 @@ mod tests {
         assert_eq!(p.input_device.as_deref(), Some("mic"));
         assert!(p.monitor);
         assert_eq!(p.preset, "Bright");
+    }
+
+    #[test]
+    fn old_settings_get_neural_defaults() {
+        let mut old = serde_json::to_value(preset("Soft").unwrap()).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("neural");
+        o.remove("neural_model");
+        let p = parse(&old.to_string()).unwrap();
+        assert!(!p.neural);
+        assert_eq!(p.neural_model, "llvc");
+        assert_eq!(p, preset("Soft").unwrap());
+    }
+
+    #[test]
+    fn preset_keeps_neural() {
+        let mut p = Params {
+            neural: true,
+            neural_model: "llvc_nc".into(),
+            ..Params::default()
+        };
+        assert!(p.apply_preset("soft"));
+        assert!(p.neural);
+        assert_eq!(p.neural_model, "llvc_nc");
+        assert_eq!(p.preset, "Soft");
+    }
+
+    #[test]
+    fn bad_model_name_sanitized() {
+        for (name, want) in [
+            ("llvc", "llvc"),
+            ("llvc_nc", "llvc_nc"),
+            ("../x", "llvc"),
+            ("", "llvc"),
+        ] {
+            let p = Params {
+                neural_model: name.into(),
+                ..Params::default()
+            }
+            .sanitized();
+            assert_eq!(p.neural_model, want, "{name}");
+        }
     }
 
     #[test]

@@ -1129,7 +1129,7 @@ pub fn run(
             .iter()
             .find(|(n, _)| *n == sp)
             .map_or(p, |(_, q)| q);
-        let y = process_offline(SR, pp, &x, 128);
+        let y = process_offline(SR, pp, &x, 128)?;
         let name = path
             .file_stem()
             .unwrap_or_default()
@@ -1172,7 +1172,7 @@ pub fn run(
     if calibrate {
         // the same scored files without calibration, for comparison
         let plain: Vec<FileStats> = par_map(&male_paths, |path| {
-            let y = process_offline(SR, p, &read_test(path, room)?, 128);
+            let y = process_offline(SR, p, &read_test(path, room)?, 128)?;
             Ok(analyze("plain", &y))
         })
         .into_iter()
