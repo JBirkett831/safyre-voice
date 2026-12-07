@@ -247,10 +247,39 @@ impl Voice {
         }
     }
 
+    /// Clear every signal state (after a numerical blow-up). Allocation free.
+    pub fn reset(&mut self) {
+        for f in self.hp.iter_mut() {
+            f.reset();
+        }
+        self.gate.env.value = 0.0;
+        self.gate.gain = 0.0;
+        self.shifter.reset();
+        for f in [&mut self.post_hp, &mut self.low, &mut self.high] {
+            f.reset();
+        }
+        self.breath.hp.reset();
+        for f in self.breath.lp.iter_mut() {
+            f.reset();
+        }
+        self.breath.env.value = 0.0;
+        self.deess.hp.reset();
+        self.deess.env_hi.value = 0.0;
+        self.deess.env_all.value = 0.0;
+        self.limiter.env.value = 0.0;
+        self.limiter.gain = 1.0;
+    }
+
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let n = input.len();
         let mut in_peak = 0.0f32;
         for (i, &x) in input.iter().enumerate() {
+            // one NaN/Inf would poison every filter state for good
+            let x = if x.is_finite() {
+                x.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
             in_peak = in_peak.max(x.abs());
             let y = self.hp[0].process(x);
             let y = self.hp[1].process(y);
@@ -258,6 +287,7 @@ impl Voice {
         }
         self.shifter.process(&self.pre[..n], &mut self.shifted[..n]);
         let mut out_peak = 0.0f32;
+        let mut bad = false;
         for i in 0..n {
             let mut y = self.post_hp.process(self.shifted[i]);
             y = self.high.process(self.low.process(y));
@@ -271,7 +301,15 @@ impl Voice {
             let mixed = self.wet * y + (1.0 - self.wet) * self.pre[i];
             let o = self.limiter.process(mixed * self.out_gain);
             out_peak = out_peak.max(o.abs());
-            output[i] = if o.is_finite() { o } else { 0.0 };
+            output[i] = if o.is_finite() {
+                o
+            } else {
+                bad = true;
+                0.0
+            };
+        }
+        if bad {
+            self.reset();
         }
         let s = &self.shifter;
         self.meters = Meters {
@@ -359,6 +397,25 @@ mod tests {
         let d = analysis::onset_delay(&x, &y, 0.05).unwrap();
         assert!((0..100).contains(&d), "{d}");
         assert!((analysis::f0_stats(SR, &y).median - 110.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn nan_or_inf_input_does_not_silence_the_output() {
+        let p = preset("Natural").unwrap();
+        let v = synth::vowel(SR, 110.0, &synth::MALE_A, 1.0, 0.0);
+        let clean = process_offline(SR, &p, &v, 128);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = v.clone();
+            x[1000] = bad;
+            let mut voice = Voice::new(SR, &p);
+            let mut y = vec![0.0; x.len()];
+            for (i, o) in x.chunks(128).zip(y.chunks_mut(128)) {
+                voice.process(i, o);
+            }
+            assert!(y.iter().all(|s| s.is_finite()));
+            let (a, b) = (analysis::rms(&y[24000..]), analysis::rms(&clean[24000..]));
+            assert!((a / b - 1.0).abs() < 0.1, "{bad}: {a} vs {b}");
+        }
     }
 
     #[test]

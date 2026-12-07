@@ -161,6 +161,18 @@ impl PitchTracker {
         }
     }
 
+    /// Clear the signal history.
+    pub fn reset(&mut self) {
+        for f in self.lp.iter_mut() {
+            f.reset();
+        }
+        self.ring.fill(0.0);
+        self.filled = 0;
+        self.raw = [None; 3];
+        self.period = None;
+        self.aperiodicity = 1.0;
+    }
+
     /// Lookback of the analysis window in full-rate samples.
     pub fn window(&self) -> usize {
         self.ring.len() * DECIM

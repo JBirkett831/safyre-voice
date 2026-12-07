@@ -110,6 +110,21 @@ impl Shifter {
         }
     }
 
+    /// Clear all signal state (keeps settings and the speaker reference).
+    pub fn reset(&mut self) {
+        self.inp.fill(0.0);
+        self.energy.fill(0.0);
+        self.out.fill(0.0);
+        self.energy_lp.reset();
+        self.tracker.reset();
+        self.marks.clear();
+        self.last_mark = None;
+        self.last_unvoiced_centre = None;
+        self.coast = 0;
+        self.voiced = false;
+        self.latency_samples = 0.0;
+    }
+
     /// Process a block. `output` gets as many samples as `input` has.
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
         assert_eq!(input.len(), output.len());
