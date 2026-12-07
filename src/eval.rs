@@ -325,14 +325,11 @@ pub fn analyze(name: &str, x: &[f32]) -> FileStats {
     st.hf_db = analysis::hf_ratio_db(SR, x, 12000.0);
 
     let x16 = wav::resample(x, SR as u32, SR16 as u32);
+    let levels = frame_levels16(&x16);
     let window: Vec<f32> = (0..WIN)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WIN as f32).cos())
         .collect();
     let bank = mel_bank();
-    let n_frames = x16.len().saturating_sub(WIN) / HOP16;
-    let levels: Vec<f32> = (0..n_frames)
-        .map(|f| rms(&x16[f * HOP16..f * HOP16 + WIN]))
-        .collect();
     let loudest = levels.iter().cloned().fold(0.0, f32::max);
     let active_floor = loudest * 10f32.powf(-35.0 / 20.0);
     st.levels = levels.clone();
@@ -966,19 +963,35 @@ pub fn train_models(corpus: &Path) -> Result<Models, String> {
     })
 }
 
-/// Full evaluation: returns the markdown table plus per-speaker lines.
-/// % of active input frames (within 35 dB of the loudest) whose output,
-/// allowing 0–30 ms of latency, is more than 20 dB quieter: speech the
-/// gate (or anything else) cut.
+/// RMS per analysis frame of a 16 kHz signal (the `FileStats::levels`
+/// framing).
+fn frame_levels16(x16: &[f32]) -> Vec<f32> {
+    let n_frames = x16.len().saturating_sub(WIN) / HOP16;
+    (0..n_frames)
+        .map(|f| rms(&x16[f * HOP16..f * HOP16 + WIN]))
+        .collect()
+}
+
+/// `FileStats::levels` of a 48 kHz signal.
+pub fn frame_levels(x: &[f32]) -> Vec<f32> {
+    frame_levels16(&wav::resample(x, SR as u32, SR16 as u32))
+}
+
+/// % of active input frames whose output, allowing 0–30 ms of latency, is
+/// more than 20 dB quieter: speech the gate (or anything else) cut.
+/// Activity (within 35 dB of the loudest frame) comes from `clean`, the
+/// levels of the file before any simulated room, so reverb tails and
+/// noise in pauses do not count as speech.
 /// Also returns the output/input level ratio (dB) over the inactive
 /// (pause) frames: how much background noise the gate removes.
-pub fn dropouts(input: &[FileStats], output: &[FileStats]) -> (f32, f32) {
+pub fn dropouts(clean: &[Vec<f32>], input: &[FileStats], output: &[FileStats]) -> (f32, f32) {
     let (mut n, mut lost) = (0usize, 0usize);
     let (mut pin, mut pout) = (0.0f64, 0.0f64);
-    for (a, b) in input.iter().zip(output) {
-        let loudest = a.levels.iter().cloned().fold(0.0, f32::max);
+    for ((c, a), b) in clean.iter().zip(input).zip(output) {
+        let loudest = c.iter().cloned().fold(0.0, f32::max);
         for (i, &l) in a.levels.iter().enumerate() {
-            if l < loudest * 10f32.powf(-35.0 / 20.0) {
+            let cl = c.get(i).copied().unwrap_or(0.0);
+            if cl < loudest * 10f32.powf(-35.0 / 20.0) {
                 if let Some(&o) = b.levels.get(i + 1) {
                     pin += (l * l) as f64;
                     pout += (o * o) as f64;
@@ -1005,9 +1018,12 @@ pub fn dropouts(input: &[FileStats], output: &[FileStats]) -> (f32, f32) {
 /// least 4 unvoiced ones) and how the converted output starts there: time
 /// until its F0 is above 1.3× the input F0, and how long it is voiced but
 /// still at (about) the input pitch before that. Medians in ms.
-pub fn onsets(input: &[FileStats], output: &[FileStats]) -> (usize, f32, f32) {
+/// Also returns the % of onsets whose output never reaches the shifted
+/// pitch within 40 frames (counted as failed, not in the medians).
+pub fn onsets(input: &[FileStats], output: &[FileStats]) -> (usize, f32, f32, f32) {
     let ms = pitch::HOP as f32 / SR * 1000.0;
     let (mut delays, mut unshifted) = (vec![], vec![]);
+    let mut failed = 0usize;
     for (a, b) in input.iter().zip(output) {
         let (ti, to) = (&a.track, &b.track);
         for i0 in 4..ti.len().saturating_sub(40) {
@@ -1033,11 +1049,14 @@ pub fn onsets(input: &[FileStats], output: &[FileStats]) -> (usize, f32, f32) {
             if let Some(d) = found {
                 delays.push(d as f32 * ms);
                 unshifted.push(un as f32 * ms);
+            } else {
+                failed += 1;
             }
         }
     }
-    let n = delays.len();
-    (n, med(delays), med(unshifted))
+    let n = delays.len() + failed;
+    let failed = 100.0 * failed as f32 / n.max(1) as f32;
+    (n, med(delays), med(unshifted), failed)
 }
 
 pub fn run(
@@ -1048,25 +1067,48 @@ pub fn run(
     calibrate: bool,
 ) -> Result<String, String> {
     let models = train_models(corpus)?;
-    let male_paths = wavs(&corpus.join("test/male"));
-    let female = load_test(&wavs(&corpus.join("test/female")), room)?;
-    let male = load_test(&male_paths, room)?;
-    if let Some(d) = out_dir {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
+    let all_male = wavs(&corpus.join("test/male"));
     let speaker = |path: &PathBuf| -> String {
         let n = path.file_stem().unwrap_or_default().to_string_lossy();
         n.split('_').next().unwrap_or("").to_string()
     };
+    // with --calibrate each speaker's first three sentences are used for
+    // tuning only and the rest are scored
+    let is_cal = |path: &PathBuf| -> bool {
+        let sp = speaker(path);
+        all_male
+            .iter()
+            .filter(|q| speaker(q) == sp)
+            .take(3)
+            .any(|q| q == path)
+    };
+    let male_paths: Vec<PathBuf> = all_male
+        .iter()
+        .filter(|q| !calibrate || !is_cal(q))
+        .cloned()
+        .collect();
+    let female = load_test(&wavs(&corpus.join("test/female")), room)?;
+    let male = load_test(&male_paths, room)?;
+    let clean_levels: Vec<Vec<f32>> = match room {
+        None => male.iter().map(|m| m.levels.clone()).collect(),
+        Some(_) => par_map(&male_paths, |p| {
+            Ok(frame_levels(&wav::read_mono(p, SR as u32)?))
+        })
+        .into_iter()
+        .collect::<Result<_, String>>()?,
+    };
+    if let Some(d) = out_dir {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
     // per speaker: calibrate on their first three sentences
     let mut cal_lines = String::new();
     let mut per_speaker: Vec<(String, Params)> = vec![];
     if calibrate {
-        let mut names: Vec<String> = male_paths.iter().map(speaker).collect();
+        let mut names: Vec<String> = all_male.iter().map(speaker).collect();
         names.dedup();
         for sp in names {
             let mut x = vec![];
-            for path in male_paths.iter().filter(|q| speaker(q) == sp).take(3) {
+            for path in all_male.iter().filter(|q| speaker(q) == sp && is_cal(q)) {
                 x.extend(read_test(path, room)?);
             }
             let c = crate::calib::calibrate(SR, &x)?;
@@ -1127,11 +1169,28 @@ pub fn run(
     row.new_ticks = Some(new as f32 / conv.iter().map(|c| c.active_s).sum::<f32>().max(1e-3));
     s.push_str(&row.markdown());
     s.push('\n');
-    let (n_on, delay, unshifted) = onsets(&male, &conv);
+    if calibrate {
+        // the same scored files without calibration, for comparison
+        let plain: Vec<FileStats> = par_map(&male_paths, |path| {
+            let y = process_offline(SR, p, &read_test(path, room)?, 128);
+            Ok(analyze("plain", &y))
+        })
+        .into_iter()
+        .collect::<Result<_, String>>()?;
+        let r = group_row(
+            "converted, uncalibrated (same files)",
+            &plain,
+            &models.full,
+            &models.timbre,
+        );
+        s.push_str(&r.markdown());
+        s.push('\n');
+    }
+    let (n_on, delay, unshifted, failed) = onsets(&male, &conv);
     s.push_str(&format!(
-        "\nvoicing onsets: {n_on}; median time from input voicing to shifted output pitch {delay:.1} ms; median voiced-but-unshifted output per onset {unshifted:.1} ms\n"
+        "\nvoicing onsets: {n_on}; median time from input voicing to shifted output pitch {delay:.1} ms; median voiced-but-unshifted output per onset {unshifted:.1} ms; never shifted within 40 frames {failed:.1} %\n"
     ));
-    let (drop, pause) = dropouts(&male, &conv);
+    let (drop, pause) = dropouts(&clean_levels, &male, &conv);
     s.push_str(&format!(
         "dropouts (active input frames whose output is >20 dB quieter): {drop:.2} %; pauses out/in {pause:.1} dB\n"
     ));
@@ -1151,7 +1210,7 @@ pub fn run(
         eps(&conv)
     ));
     if calibrate {
-        s.push_str("\ncalibration (first three sentences per speaker):\n");
+        s.push_str("\ncalibration (first three sentences per speaker, not scored):\n");
         s.push_str(&cal_lines);
     }
     s.push_str("\nconverted, per speaker: female % frames F0+MFCC / MFCC only, F0 median\n");
