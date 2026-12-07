@@ -139,6 +139,17 @@ impl Biquad {
         y
     }
 
+    /// Move the coefficients a fraction `k` towards `t` (per-sample
+    /// smoothing of parameter changes, keeps the state).
+    #[inline]
+    pub fn glide_to(&mut self, t: &Biquad, k: f32) {
+        self.b0 += k * (t.b0 - self.b0);
+        self.b1 += k * (t.b1 - self.b1);
+        self.b2 += k * (t.b2 - self.b2);
+        self.a1 += k * (t.a1 - self.a1);
+        self.a2 += k * (t.a2 - self.a2);
+    }
+
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;

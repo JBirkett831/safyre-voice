@@ -157,6 +157,12 @@ pub struct Voice {
     post_hp: Biquad,
     low: Biquad,
     high: Biquad,
+    /// Settings land here; `low`/`high`/`out_gain` glide towards them so
+    /// slider moves don't click (zipper noise).
+    low_target: Biquad,
+    high_target: Biquad,
+    out_gain_target: f32,
+    glide: f32,
     breath: Breath,
     deess: DeEsser,
     limiter: Limiter,
@@ -182,6 +188,10 @@ impl Voice {
             post_hp: Biquad::highpass(sr, 80.0, 0.707),
             low: Biquad::identity(),
             high: Biquad::identity(),
+            low_target: Biquad::identity(),
+            high_target: Biquad::identity(),
+            out_gain_target: 1.0,
+            glide: 1.0 - coef(sr, 0.01),
             breath: Breath {
                 noise: Noise::new(0x5afe),
                 hp: Biquad::highpass(sr, 1500.0, 0.707),
@@ -213,6 +223,9 @@ impl Voice {
         };
         v.set_params(p);
         v.wet = v.wet_target;
+        v.low = v.low_target;
+        v.high = v.high_target;
+        v.out_gain = v.out_gain_target;
         v
     }
 
@@ -225,10 +238,8 @@ impl Voice {
         s.intonation.semitones = p.semitones;
         s.intonation.target_hz = p.target_hz;
         s.intonation.expand = p.intonation;
-        self.low
-            .set_coeffs(&Biquad::low_shelf(sr, 250.0, p.body_db));
-        self.high
-            .set_coeffs(&Biquad::high_shelf(sr, 3000.0, p.brightness_db));
+        self.low_target = Biquad::low_shelf(sr, 250.0, p.body_db);
+        self.high_target = Biquad::high_shelf(sr, 3000.0, p.brightness_db);
         self.breath.amount = p.breath;
         self.deess.amount = p.deess;
         self.gate.thresh = if p.gate_db <= -79.9 {
@@ -236,7 +247,7 @@ impl Voice {
         } else {
             db_to_lin(p.gate_db)
         };
-        self.out_gain = db_to_lin(p.output_db);
+        self.out_gain_target = db_to_lin(p.output_db);
         self.wet_target = if p.enabled { 1.0 } else { 0.0 };
     }
 
@@ -290,6 +301,10 @@ impl Voice {
         let mut bad = false;
         for i in 0..n {
             let mut y = self.post_hp.process(self.shifted[i]);
+            let k = self.glide;
+            self.low.glide_to(&self.low_target, k);
+            self.high.glide_to(&self.high_target, k);
+            self.out_gain += k * (self.out_gain_target - self.out_gain);
             y = self.high.process(self.low.process(y));
             y = self.breath.process(y);
             y = self.deess.process(y);
@@ -416,6 +431,29 @@ mod tests {
             let (a, b) = (analysis::rms(&y[24000..]), analysis::rms(&clean[24000..]));
             assert!((a / b - 1.0).abs() < 0.1, "{bad}: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn setting_changes_glide_instead_of_jumping() {
+        let mut p = preset("Natural").unwrap();
+        p.enabled = false;
+        p.gate_db = -80.0;
+        let x: Vec<f32> = synth::sine(SR, 1000.0, 0.5)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect();
+        let mut voice = Voice::new(SR, &p);
+        let mut y = vec![0.0; x.len()];
+        voice.process(&x[..9600], &mut y[..9600]);
+        p.output_db = 12.0;
+        p.brightness_db = 8.0;
+        voice.set_params(&p);
+        voice.process(&x[9600..], &mut y[9600..]);
+        let before = analysis::peak(&y[9600 - 96..9600]);
+        let first = analysis::peak(&y[9600..9600 + 96]);
+        let later = analysis::peak(&y[19200..20000]);
+        assert!(first < before * 1.5, "{before} -> {first}");
+        assert!(later > before * 3.0, "{before} -> {later}");
     }
 
     #[test]

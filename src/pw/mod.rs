@@ -87,6 +87,7 @@ struct CapCtx {
     to_monitor: rtrb::Producer<f32>,
     monitor_on: bool,
     monitor_gain: f32,
+    monitor_gain_target: f32,
     buf: Vec<f32>,
     /// Copy of the input when PipeWire hands us a misaligned chunk.
     inbuf: Vec<f32>,
@@ -223,7 +224,7 @@ impl CapCtx {
         {
             self.voice.set_params(&p);
             self.monitor_on = p.monitor;
-            self.monitor_gain = db_to_lin(p.monitor_db);
+            self.monitor_gain_target = db_to_lin(p.monitor_db);
             self.seen = v;
         }
         let out = &mut self.buf[..n];
@@ -235,7 +236,10 @@ impl CapCtx {
             }
         }
         if self.monitor_on {
+            // ~10 ms glide so volume changes don't click
+            let k = 1.0 - crate::dsp::filters::coef(SR, 0.01);
             for &s in out.iter() {
+                self.monitor_gain += k * (self.monitor_gain_target - self.monitor_gain);
                 let _ = self.to_monitor.push(s * self.monitor_gain);
             }
         }
@@ -412,6 +416,7 @@ impl Engine {
                 to_monitor: mon_tx,
                 monitor_on: false,
                 monitor_gain: 0.0,
+                monitor_gain_target: 0.0,
                 buf: vec![0.0; RING],
                 inbuf: vec![0.0; RING],
             })),
