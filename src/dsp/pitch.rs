@@ -273,6 +273,10 @@ impl PitchTracker {
             if rms >= self.energy_floor
                 && let Some(r) = yin(short, self.tau_min, tau_max, None, &mut self.scratch)
                 && r.aperiodicity < FAST_APERIODICITY
+                // a dip in the last 10 % of a narrowed range is often a
+                // longer period beyond it read short (73 Hz with a 110 Hz
+                // reference read 81 Hz): wait for the full search
+                && (tau_max == self.tau_max || r.tau < 0.9 * tau_max as f32)
             {
                 raw = Some(r.tau * DECIM as f32);
                 fast = true;
@@ -343,6 +347,25 @@ mod tests {
         let (narrow, f_narrow) = first(110.0 * 0.707);
         assert!(narrow < full, "{narrow} vs {full}");
         assert!((f_full - 110.0).abs() < 2.0 && (f_narrow - 110.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn narrow_onset_range_does_not_read_a_lower_voice_high() {
+        // 73 Hz voice, onset range narrowed for a 110 Hz speaker: the
+        // first estimate must not come from the edge of the narrowed range
+        let mut x = vec![0.0; 9600];
+        x.extend(synth::vowel(SR, 73.0, &synth::MALE_A, 0.3, 0.0));
+        let mut t = PitchTracker::new(SR);
+        t.fast_onset = true;
+        t.onset_f0_min = 110.0 * 0.707;
+        let first = x
+            .chunks(HOP)
+            .find_map(|c| {
+                t.push(c);
+                t.f0()
+            })
+            .expect("never voiced");
+        assert!((first - 73.0).abs() < 2.0, "first estimate {first} Hz");
     }
 
     #[test]
