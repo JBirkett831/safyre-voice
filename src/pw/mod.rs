@@ -113,7 +113,15 @@ struct OutCtx {
     from: rtrb::Consumer<f32>,
     shared: Arc<Shared>,
     is_source: bool,
+    /// Consecutive reads that left samples queued (virtual mic only).
+    residue_cycles: u32,
 }
+
+/// The virtual mic is triggered right after each capture cycle, so a read
+/// normally empties its ring. Samples still queued after this many reads
+/// in a row (left over from start-up or a missed trigger) are pure added
+/// latency and are dropped.
+const RESIDUE_CYCLES: u32 = 16;
 
 static CAPTURE_EVENTS: pw_stream_events = pw_stream_events {
     version: PW_VERSION_STREAM_EVENTS,
@@ -320,6 +328,19 @@ unsafe extern "C" fn on_output(data: *mut c_void) {
             }
             avail = n;
         }
+        if ctx.is_source && avail > n {
+            ctx.residue_cycles += 1;
+            if ctx.residue_cycles >= RESIDUE_CYCLES {
+                let skip = avail - n;
+                if let Ok(c) = ctx.from.read_chunk(skip) {
+                    c.commit_all();
+                }
+                sh.dropped.fetch_add(skip as u64, Relaxed);
+                avail = n;
+            }
+        } else {
+            ctx.residue_cycles = 0;
+        }
         let take = avail.min(n);
         if let Ok(c) = ctx.from.read_chunk(take) {
             let (a, bb) = c.as_slices();
@@ -464,6 +485,7 @@ impl Engine {
                 from: mon_rx,
                 shared: shared.clone(),
                 is_source: false,
+                residue_cycles: 0,
             })),
             common,
             quantum: p.quantum,
@@ -477,6 +499,7 @@ impl Engine {
             from: src_rx,
             shared: shared.clone(),
             is_source: true,
+            residue_cycles: 0,
         });
         e.lock();
         let r = (|| {
