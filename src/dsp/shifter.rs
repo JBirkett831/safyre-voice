@@ -94,11 +94,21 @@ impl Warp {
         self.re.fill(0.0);
         self.im.fill(0.0);
         let inv = std::f32::consts::PI / h_a;
+        let (mut sw, mut swx) = (0.0f32, 0.0f32);
         for i in -hn..=hn {
             let w = 0.5 + 0.5 * (i as f32 * inv).cos();
             let a = inp[idx(c1 + i)];
             let b = inp[idx(c2 + i)];
-            self.re[(WN as i64 / 2 + i) as usize] = w * (a + mix * (b - a));
+            let v = a + mix * (b - a);
+            self.re[(WN as i64 / 2 + i) as usize] = w * v;
+            sw += w;
+            swx += w * v;
+        }
+        // zero-mean grain (see `Shifter::grain_dc`)
+        let m = swx / sw.max(1e-9);
+        for i in -hn..=hn {
+            let w = 0.5 + 0.5 * (i as f32 * inv).cos();
+            self.re[(WN as i64 / 2 + i) as usize] -= w * m;
         }
         self.fft.run(&mut self.re, &mut self.im, false);
         // real cepstrum of the log magnitude, liftered below ~0.6 period
@@ -239,7 +249,7 @@ impl Shifter {
             alpha: 1.0,
             low_boost: 1.0,
             warp: Warp::new(),
-            grain_periods: 1.0,
+            grain_periods: 0.75,
             grain_mix: 0.5,
             intonation: Intonation::new(),
             last_f0_in: 0.0,
@@ -538,6 +548,12 @@ impl Shifter {
                 self.out[idx(j)] += g.gain * t as f32 * s;
             }
         } else {
+            let dc = if g.voiced {
+                let a = self.grain_dc(g.centre, g.h_a);
+                a + g.mix * (self.grain_dc(g.centre2, g.h_a) - a)
+            } else {
+                0.0
+            };
             for j in j0..=j1 {
                 let d = j as f64 - t_s;
                 let w = 0.5 + 0.5 * (d * inv).cos();
@@ -547,7 +563,7 @@ impl Shifter {
                     let s2 = self.interp(g.centre2 + d * ratio);
                     s += g.mix * (s2 - s);
                 }
-                self.out[idx(j)] += g.gain * w as f32 * s;
+                self.out[idx(j)] += g.gain * w as f32 * (s - dc);
             }
         }
         let lat = (t_s - g.centre) as f32;
@@ -559,6 +575,24 @@ impl Shifter {
         } else {
             self.last_unvoiced_centre = Some(g.centre);
         }
+    }
+
+    /// Hann-weighted mean of the analysis grain. A voiced grain shorter
+    /// than two periods, always cut at the same glottal phase, has a
+    /// consistent offset: repeated at the output rate it adds DC and a
+    /// low-frequency pulse train (heard as a thump/sub-harmonic), so it is
+    /// removed from every voiced grain.
+    fn grain_dc(&self, centre: f64, h_a: f32) -> f32 {
+        let c = centre.round() as i64;
+        let hn = h_a.floor() as i64;
+        let inv = std::f32::consts::PI / h_a;
+        let (mut sw, mut swx) = (0.0f32, 0.0f32);
+        for i in -hn..=hn {
+            let w = 0.5 + 0.5 * (i as f32 * inv).cos();
+            sw += w;
+            swx += w * self.inp[idx(c + i)];
+        }
+        swx / sw.max(1e-9)
     }
 
     /// Band-limited interpolation of the input at fractional position `x`.
@@ -746,7 +780,11 @@ mod tests {
                 clicks == 0 && hf < -50.0,
                 "{st}/{a}: clicks {clicks} hf {hf}"
             );
-            assert!(analysis::dc(&y).abs() < 1e-3);
+            assert!(
+                analysis::dc(&y).abs() < 1e-3,
+                "{st}/{a}: dc {}",
+                analysis::dc(&y)
+            );
             let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
             assert!(dl.abs() < 2.0, "{st}/{a}: level change {dl} dB");
         }

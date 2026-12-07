@@ -63,7 +63,7 @@ pub fn preset(name: &str) -> Option<Params> {
         target_hz: 200.0,
         formant: 1.15,
         low_boost: 1.15,
-        grain_periods: 1.0,
+        grain_periods: 0.75,
         grain_mix: 0.5,
         intonation: 0.2,
         brightness_db: 3.0,
@@ -148,7 +148,7 @@ impl Params {
         self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
         self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
         self.formant = c(self.formant, 0.85, 1.4, 1.15);
-        self.grain_periods = c(self.grain_periods, 0.75, 2.0, 1.0);
+        self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.75);
         self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
         self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
         self.intonation = c(self.intonation, 0.0, 1.0, 0.2);

@@ -603,6 +603,9 @@ pub struct GroupRow {
     pub files: usize,
     pub f0_med: f32,
     pub f0_iqr_st: f32,
+    /// % of voiced frames below 140 Hz (male-range pitch: onsets that are
+    /// not shifted yet, octave errors).
+    pub f0_low: f32,
     pub f1: f32,
     pub f2: f32,
     pub f3: f32,
@@ -683,6 +686,7 @@ pub fn group_row(
         files: files.len(),
         f0_med: percentile(&mut f0s.clone(), 0.5),
         f0_iqr_st: 12.0 * (p75 / p25).log2(),
+        f0_low: 100.0 * f0s.iter().filter(|f| **f < 140.0).count() as f32 / f0s.len().max(1) as f32,
         f1: fm(0),
         f2: fm(1),
         f3: fm(2),
@@ -703,16 +707,17 @@ pub fn group_row(
     }
 }
 
-pub const HEADER: &str = "| group | files | F0 med Hz | F0 IQR st | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | female % (F0+MFCC) frames/utts | female % (MFCC only) frames/utts | flux dB | ticks /s | ticks per voicing edge | doubling % | SHR dB | >12 kHz dB | new ticks /s |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|";
+pub const HEADER: &str = "| group | files | F0 med Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | female % (F0+MFCC) frames/utts | female % (MFCC only) frames/utts | flux dB | ticks /s | ticks per voicing edge | doubling % | SHR dB | >12 kHz dB | new ticks /s |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|";
 
 impl GroupRow {
     pub fn markdown(&self) -> String {
         format!(
-            "| {} | {} | {:.0} | {:.1} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.2} | {:.1} | {:.0} / {:.0} | {:.0} / {:.0} | {:.2} | {:.2} | {:.3} | {:.1} | {:.1} | {:.0} | {} |",
+            "| {} | {} | {:.0} | {:.1} | {:.1} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.2} | {:.1} | {:.0} / {:.0} | {:.0} / {:.0} | {:.2} | {:.2} | {:.3} | {:.1} | {:.1} | {:.0} | {} |",
             self.name,
             self.files,
             self.f0_med,
             self.f0_iqr_st,
+            self.f0_low,
             self.f1,
             self.f2,
             self.f3,
