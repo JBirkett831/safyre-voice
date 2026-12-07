@@ -31,20 +31,35 @@ error guard), 3-point median smoothing, voicing = aperiodicity < 0.25.
   low-passed peak of a period; each next mark is `prev + T` refined by
   maximising normalised cross-correlation (±15 % T) with the previous
   period, so marks sit on equivalent points of each glottal cycle.
-* **Synthesis**: output marks are spaced `T/β`. Each output mark takes the
-  newest analysis mark whose grain is complete in time (freshest-grain
-  policy ⇒ minimal latency, duration preserved automatically in
-  streaming).
-* **Formants**: the grain (Hann, analysis half-width `h_a`) is resampled by
-  α while being overlap-added (output half-width `h_o = h_a/α`), which
-  scales the spectral envelope by α independently of β. `h_a = T` unless
-  α > β, then `h_a = α·T/β` so grains still overlap.
+* **Synthesis**: output marks are spaced `T/β`. Each output mark shows
+  the input at a constant delay `h_o + h_a + 0.5·T` behind it and
+  crossfades the two analysis grains around that point (`grain_mix`);
+  when that point is newer than the newest complete grain, the newest is
+  used. Duration is preserved automatically in streaming. The crossfade
+  replaces the repeat/skip pattern of whole cycles (period-doubling,
+  roughness) with a smooth progression.
+* **Grains**: Hann, analysis half-width `h_a = 0.75·T` (`grain_periods`),
+  widened so the output half-width `h_o = h_a/α` is never below the hop
+  `T/β` (constant overlap). Every voiced grain has its Hann-weighted mean
+  removed: a grain shorter than two periods, cut at the same glottal phase
+  each time, otherwise carries an offset that repeats at the output rate
+  (DC plus a sub-harmonic).
+* **Formants**: the grain is resampled by α while being overlap-added,
+  which scales the spectral envelope by α independently of β. On top of
+  that the F1 region gets an extra lift (`low_boost`, ×1.15 in Natural):
+  per grain, FFT (2048) → cepstrally smoothed log envelope E (lifter at
+  0.6·T) → gain E(w⁻¹(α f))/E(f), clamped to ±12 dB, with
+  w(f) = r(f)·f, r = α·boost below 600 Hz, α above 3 kHz, log-interpolated
+  between → inverse FFT. The grain is already complete, so this adds no
+  latency (≈1.2 % of a core). Measured on real speech this is what moves
+  F1 the way real female voices differ from male ones (F1 +47 %, F2/F3
+  +10 % on the same CMU ARCTIC sentences).
 * **Unvoiced**: plain 50 %-overlap Hann OLA with fixed 5.3 ms half-width,
   also resampled by α (noise keeps its timing; fricatives get brighter).
 * **Gain**: `sqrt(α/β)` for voiced grains (pulse density ×β, pulse energy
   ÷α), 1 for unvoiced.
-* Latency: `h_o + h_a` + up to one period (choice of freshest mark), i.e.
-  ~15–25 ms for a 100–130 Hz voice; unvoiced ~11.5 ms.
+* Latency: about `h_o + h_a + 0.5·T`, ≈ 18 ms measured for a 110 Hz
+  voice at quantum 128; unvoiced ~11.5 ms.
 
 ### Intonation map
 `ref` = slow EMA (≈2 s of voiced audio) of input log-F0, seeded at 120 Hz.
@@ -78,17 +93,33 @@ other by the session manager):
    chosen sink).
 
 All nodes belong to our client, so PipeWire removes them when the process
-exits or crashes — nothing to clean up, nothing persistent.
+exits or crashes — nothing to clean up, nothing persistent. Only one
+engine runs per user (flock on `$XDG_RUNTIME_DIR/safyre-voice.lock`).
+Callback contexts are handed to PipeWire as `Box::into_raw` pointers and
+turned back into Boxes only after `pw_stream_destroy`; state callbacks
+(main loop) touch only fields the data thread never writes. Capture
+callbacks flush denormals to zero for their duration; input samples that
+are not finite are zeroed, and a non-finite output resets the DSP state.
+The window watches stream states and capture progress and restarts the
+engine with back-off (1 → 30 s) after an error or a 2 s stall.
 Requested quantum `node.latency = 128/48000` (configurable). Ring drift
 control: before a read, if more than two quanta are queued the excess is
 dropped; underruns output silence.
 
 ## Program modes
-* GUI (default): eframe/egui window, greyscale, centred column (oval drop
-  safe), settings in `~/.config/safyre-voice/settings.json`.
+* GUI (default): eframe/egui window, light greyscale like the rest of
+  Safyre; rows placed inside the ellipse inscribed in the window (a drop's
+  worst-case shape), settings in `~/.config/safyre-voice/settings.json`
+  (an unreadable file is kept as `settings.json.bad`). Gain, shelf and
+  monitor-volume changes glide over ~10 ms.
 * `--headless [--preset P]`: engine only, Ctrl-C to quit.
 * `--process in.wav out.wav [--preset P]`: offline, same DSP and block size.
 * `--analyze file.wav`: F0 median, formant F1/F2 (LPC), RMS, DC, HF/clicks.
+* `--eval CORPUS`: objective female/naturalness metrics on real speech
+  (CMU ARCTIC via `scripts/fetch-corpus.sh`): converted male vs real
+  female vs real male, including a small GMM gender classifier trained on
+  other speakers. `--metrics file.wav...`: per-file HNR, jitter, shimmer,
+  roughness, ticks. See docs/results.md.
 * `--measure-latency`: in-process end-to-end loopback measurement through a
   temporary null sink (removed afterwards).
 

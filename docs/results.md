@@ -8,15 +8,16 @@ and a recorder stream records the "Safyre Voice" virtual mic, all in one
 driver group. Latency = time between the signal crossing a threshold in the
 test source and in the recording (median of 8–9 events).
 
-| quantum | bypass (buffering only) | unvoiced (noise burst) | voiced (level step inside a 110 Hz vowel) |
+| quantum | bypass (buffering only) | unvoiced (noise burst) | voiced (level step inside a 110 Hz vowel), before → now |
 |--------:|------:|------:|------:|
-| 64      | 1.3 ms | 11.4 ms | 20.8 ms |
-| 128 (default) | 2.7 ms | 11.4 ms | 20.9 ms |
-| 256     | 5.4 ms | 11.4 ms | 22.2 ms |
+| 64      | 1.3 ms | 11.4 ms | 20.8 → 17.4 ms |
+| 128 (default) | 2.7 ms | 11.4 ms | 20.9 → 18.1 ms |
+| 256     | 5.4 ms | 11.4 ms | 22.2 → 18.4 ms |
 
-Algorithmic part: unvoiced grains `h_o + h_a` = 256 + 294 samples (11.5 ms);
-voiced grains `h_o + h_a` + up to one period (≈ 15–21 ms for a 100–130 Hz
-voice). Because grains are taken from the newest complete input, a larger
+"Before" is 82a3c78; "now" has 0.75-period grains and the grain crossfade
+(see the real-speech section). Algorithmic part: unvoiced grains
+`h_o + h_a` = 256 + 294 samples (11.5 ms); voiced grains about
+`h_o + h_a + 0.5·T`. Because grains are taken from the newest complete input, a larger
 quantum mostly replaces algorithmic delay rather than adding to it.
 Not included: microphone hardware/driver latency (PipeWire reports it as
 `capture_delay`; the Apple built-in mic path goes through the Asahi DSP
@@ -24,8 +25,9 @@ filter chain) and whatever buffering the consuming app adds.
 
 ## CPU
 
-* `--bench`: 10 s of speech-like audio in 0.15 s → real-time factor 0.015
-  (1.5 % of one core); worst 128-frame block 115–170 µs of a 2667 µs budget.
+* `--bench`: 10 s of speech-like audio in 0.29 s → real-time factor 0.029
+  (2.9 % of one core; 1.5 % before the per-grain envelope warp); worst
+  128-frame block 240–370 µs of a 2667 µs budget.
 * Live headless engine, 128 quantum, processing speech: 3.9 % of one core
   for the whole process (`/proc/PID/stat` utime+stime over 10 s).
 
@@ -82,7 +84,8 @@ no test nodes left.
 
 ## Not tested
 
-* A real human voice (only espeak-ng and synthetic vowels).
+* A live human voice through a real microphone (CMU ARCTIC studio
+  recordings are real voices, see below, but not a live mic/room).
 * Real apps (Discord/OBS/browser) selecting the virtual mic; pw-record did.
 * The Apple built-in mic path end to end, and the "hear myself" monitor by ear.
 * The window was checked in an offscreen meniscus drop (screenshot), not
@@ -136,3 +139,45 @@ converted, per speaker: female % frames F0+MFCC / MFCC only, F0 median
   ksp: 67 / 49  F0 187
   rms: 64 / 56  F0 178
 ```
+
+### After this round (Natural preset)
+
+| group | F0 Hz | F0<140 % | F1 | F2 | F3 | HNR dB | jitter % | shimmer % | female % F0+MFCC frames/utts | female % MFCC-only frames/utts | ticks/s | doubling % | SHR dB | new ticks/s |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 115 | 91.3 | 378 | 1825 | 2906 | 12.4 | 2.03 | 8.3 | 14 / 0 | 28 / 10 | 1.71 | 3.0 | -12.4 | – |
+| real female | 185 | 5.0 | 554 | 2005 | 3168 | 18.2 | 1.42 | 5.0 | 90 / 100 | 81 / 100 | 0.93 | 0.6 | -31.1 | – |
+| train female (4 other speakers, other text) | 201 | 13.4 | 373 | 1968 | 3017 | 14.4 | 2.00 | 5.8 | 90 / 100 | 88 / 100 | 1.32 | 1.4 | -27.1 | – |
+| converted, baseline 82a3c78 | 185 | – | 435 | 1901 | 3073 | 10.8 | 2.07 | 7.2 | 73 / 100 | 64 / 87 | 0.69 | 1.7 | -21.2 | 0.16 |
+| **converted, now** | 185 | 7.5 | 537 | 2023 | 3184 | 11.5 | 1.95 | 6.8 | 80 / 100 | 73 / 99 | 0.71 | 1.4 | -22.7 | 0.16 |
+
+Per speaker now (female % F0+MFCC / MFCC only): awb 80/75, bdl 83/79,
+jmk 84/77, ksp 80/64, rms 75/70 (baseline 81/76, 81/74, 74/64, 67/49,
+64/56). Other presets now: Soft 74/68 % (F0 176 Hz), Bright 87/79 %
+(198 Hz), Subtle 53/57 % (163 Hz; meant to be in between).
+
+Formants, LPC tilt and HNR differ a lot between speakers and texts (the
+training females read other sentences: their F1 median is 373 Hz), so
+the formant comparison that matters is converted vs real female on the
+same sentences: F1/F2/F3 now within 3 %/1 %/1 % of it (baseline −21 %,
+−5 %, −3 %).
+
+Steps, each measured on the full eval (only kept ones are in the code):
+
+| change | result | kept |
+|---|---|---|
+| F1-region envelope lift ×1.15 on top of α 1.15 (per-grain cepstral warp) | F1 435→522 Hz, MFCC-only female 64→73 % frames, 87→99 % utterances | yes |
+| same with ×1.25, or α 1.20 | F2/F3 overshoot the real female by 2–3 %; classifier a little higher (76–79 %) | no (overfits the classifier) |
+| fade the warped grain's outer 20 % | >12 kHz artefact energy back from −50 to −58 dB | yes (part of the warp) |
+| grain crossfade at constant delay h_o+h_a+0.5T | HNR +0.9 dB, jitter −0.25, SHR −2.3 dB; latency +0.4 ms | yes |
+| crossfade delay 1.0 T / 0.75 T | a little smoother still, but +5 ms / +2 ms latency | no |
+| grains 0.75 T (with zero-mean grains) | HNR +0.5 dB, jitter −0.16, shimmer −0.5; voiced latency −2.4 ms | yes |
+| grains 1.5 T | HNR 8.8 dB, jitter 2.5 %, +7 ms latency | no |
+| brightness 0 dB instead of +3 | tilt closer to the test females but the training females are brighter; female % equal | no (no clear win) |
+| breath 0 / 0.35 (old noise path) | female 71 % / 75 % (0.15: 73 %) | default unchanged |
+| breath inside the grains (glottal-synchronous, envelope-shaped) | female 71–73 % vs 73 % with the simpler path, HNR lower | no |
+| offset: unvoiced path continues from the last voiced grain | more ticks (0.71→0.98/s, new ticks 0.16→0.28/s) | no |
+| marks pulled to the energy peak | neutral to slightly worse jitter | no |
+
+Live path with the new chain (`scripts/live-test.sh`, bdl_a0001): F0 194
+Hz, HNR 7.9 dB, jitter 1.85 %, same as offline (196 Hz, 8.0 dB, 2.13 %);
+no test nodes left.
