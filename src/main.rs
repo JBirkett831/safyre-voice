@@ -129,7 +129,10 @@ fn run(args: &[String]) -> Result<(), String> {
             bench();
             Ok(())
         }
-        "--measure-latency" => safyre_voice::pw::measure::run(&params_for(args)?),
+        "--measure-latency" => {
+            let _lock = params::instance_lock()?;
+            safyre_voice::pw::measure::run(&params_for(args)?)
+        }
         "--list-devices" => {
             let d = safyre_voice::devices::list();
             println!("inputs:");
@@ -143,7 +146,10 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "--headless" => headless(args),
-        "" => safyre_voice::gui::run(),
+        "" => {
+            let _lock = params::instance_lock()?;
+            safyre_voice::gui::run()
+        }
         _ => Err(format!("{USAGE}\n(unknown option: {first})")),
     }
 }
@@ -158,6 +164,7 @@ fn headless(args: &[String]) -> Result<(), String> {
         p.monitor = true;
     }
     let seconds: Option<f64> = opt(args, "--seconds").and_then(|s| s.parse().ok());
+    let _lock = params::instance_lock()?;
     let engine = safyre_voice::pw::Engine::start(&p)?;
     println!(
         "Safyre Voice running ({} preset) — select \"{}\" as the microphone in your apps. Ctrl-C quits.",

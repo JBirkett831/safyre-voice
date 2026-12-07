@@ -50,6 +50,8 @@ struct App {
     meter_in: f32,
     meter_out: f32,
     health: Health,
+    /// One-off message (e.g. settings file was unreadable).
+    notice: Option<String>,
 }
 
 /// Watches the running engine: stream errors or a capture stream that has
@@ -128,7 +130,7 @@ fn style(ctx: &egui::Context) {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         style(ctx);
-        let params = params::load();
+        let (params, notice) = params::load_checked();
         let mut app = App {
             params,
             engine: None,
@@ -141,6 +143,7 @@ impl App {
             meter_in: 0.0,
             meter_out: 0.0,
             health: Health::new(),
+            notice,
         };
         app.start();
         app
@@ -560,6 +563,14 @@ impl App {
 
     fn footer(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+        if let Some(n) = self.notice.clone()
+            && ui
+                .add(egui::Label::new(RichText::new(n).small().color(DIM)).sense(Sense::click()))
+                .on_hover_text("Click to dismiss")
+                .clicked()
+        {
+            self.notice = None;
+        }
         if let Some(err) = self.error.clone() {
             ui.label(RichText::new(err).small().color(BRIGHT));
             if ui.button("Try again").clicked() {

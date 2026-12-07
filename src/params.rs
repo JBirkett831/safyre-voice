@@ -163,17 +163,67 @@ pub fn settings_path() -> PathBuf {
 }
 
 pub fn load() -> Params {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Params>(&s).ok())
-        .unwrap_or_default()
-        .sanitized()
+    load_checked().0
+}
+
+/// Load the settings. An unreadable file is moved aside to
+/// `settings.json.bad` (so the next save doesn't destroy it) and a notice
+/// for the user is returned with the defaults.
+pub fn load_checked() -> (Params, Option<String>) {
+    let path = settings_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (Params::default(), None);
+    };
+    match serde_json::from_str::<Params>(&text) {
+        Ok(p) => (p.sanitized(), None),
+        Err(e) => {
+            let bad = path.with_extension("json.bad");
+            let moved = std::fs::rename(&path, &bad).is_ok();
+            let note = if moved {
+                format!(
+                    "Settings were unreadable ({e}); using defaults. The old file is {}",
+                    bad.display()
+                )
+            } else {
+                format!("Settings were unreadable ({e}); using defaults.")
+            };
+            (Params::default(), Some(note))
+        }
+    }
+}
+
+/// Held for the life of a process that runs the engine, so a second copy
+/// doesn't publish a duplicate "Safyre Voice" microphone.
+pub struct InstanceLock(#[allow(dead_code)] std::fs::File);
+
+pub fn instance_lock() -> Result<InstanceLock, String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    instance_lock_at(&dir.join("safyre-voice.lock"))
+}
+
+fn instance_lock_at(path: &std::path::Path) -> Result<InstanceLock, String> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(InstanceLock(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(
+            "Safyre Voice is already running (only one copy can own the virtual microphone)".into(),
+        ),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 pub fn save(p: &Params) -> std::io::Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("settings.json.tmp");
+    let tmp = dir.join(format!("settings.json.{}.tmp", std::process::id()));
     std::fs::write(
         &tmp,
         serde_json::to_string_pretty(p).map_err(std::io::Error::other)?,
@@ -184,6 +234,16 @@ pub fn save(p: &Params) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_instance_lock() {
+        let path = std::env::temp_dir().join(format!("sv-lock-{}", std::process::id()));
+        let a = instance_lock_at(&path).unwrap();
+        assert!(instance_lock_at(&path).is_err());
+        drop(a);
+        assert!(instance_lock_at(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn presets_exist_and_are_sane() {
@@ -236,6 +296,14 @@ mod tests {
         let p = preset("Bright").unwrap();
         save(&p).unwrap();
         assert_eq!(load(), p);
+        // a corrupt file is kept aside, not silently overwritten later
+        std::fs::write(settings_path(), "{ nope").unwrap();
+        let (q, note) = load_checked();
+        assert_eq!(q, Params::default());
+        assert!(note.is_some());
+        assert!(!settings_path().exists());
+        let bad = config_dir().join("settings.json.bad");
+        assert_eq!(std::fs::read_to_string(bad).unwrap(), "{ nope");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
