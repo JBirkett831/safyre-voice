@@ -89,6 +89,9 @@ pub const SPA_DIRECTION_OUTPUT: u32 = 1;
 pub const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 pub const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
 pub const PW_STREAM_FLAG_RT_PROCESS: u32 = 1 << 4;
+/// Not scheduled by the graph: runs when `pw_stream_trigger_process` is
+/// called (here: from the capture callback, right after the DSP).
+pub const PW_STREAM_FLAG_TRIGGER: u32 = 1 << 9;
 pub const PW_STREAM_STATE_ERROR: c_int = -1;
 pub const PW_STREAM_STATE_STREAMING: c_int = 3;
 
@@ -124,6 +127,7 @@ pub struct Lib {
     pub pw_stream_queue_buffer: unsafe extern "C" fn(*mut pw_stream, *mut pw_buffer) -> c_int,
     pub pw_stream_get_time_n: unsafe extern "C" fn(*mut pw_stream, *mut pw_time, usize) -> c_int,
     pub pw_stream_get_node_id: unsafe extern "C" fn(*mut pw_stream) -> u32,
+    pub pw_stream_trigger_process: unsafe extern "C" fn(*mut pw_stream) -> c_int,
 }
 
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
@@ -161,6 +165,7 @@ unsafe fn load() -> Result<Lib, String> {
         pw_stream_queue_buffer: sym!(pw_stream_queue_buffer),
         pw_stream_get_time_n: sym!(pw_stream_get_time_n),
         pw_stream_get_node_id: sym!(pw_stream_get_node_id),
+        pw_stream_trigger_process: sym!(pw_stream_trigger_process),
         _lib: l,
     };
     unsafe { (lib.pw_init)(std::ptr::null_mut(), std::ptr::null_mut()) };

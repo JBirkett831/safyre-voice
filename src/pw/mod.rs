@@ -69,7 +69,8 @@ impl Shared {
         self.params.lock().unwrap().clone()
     }
 
-    /// Ring + DSP + one quantum of capture buffering, in milliseconds.
+    /// Ring + DSP + one quantum (the capture device's period; the
+    /// triggered virtual mic itself adds none), in milliseconds.
     pub fn latency_ms(&self) -> f32 {
         let q = self.quantum.load(Relaxed) as f32;
         let ring = self.ring_fill.load(Relaxed) as f32;
@@ -91,6 +92,10 @@ struct CapCtx {
     buf: Vec<f32>,
     /// Copy of the input when PipeWire hands us a misaligned chunk.
     inbuf: Vec<f32>,
+    /// The virtual-mic stream, triggered after every capture cycle so it
+    /// sends this cycle's output instead of the previous one's (null: the
+    /// graph schedules it on its own).
+    trigger: *mut pw_stream,
 }
 
 struct OutCtx {
@@ -213,6 +218,9 @@ unsafe extern "C" fn on_capture(data: *mut c_void) {
         ctx.shared.capture_delay.store(t.delay as i32, Relaxed);
     }
     unsafe { (lib.pw_stream_queue_buffer)(ctx.stream, b) };
+    if !ctx.trigger.is_null() {
+        unsafe { (lib.pw_stream_trigger_process)(ctx.trigger) };
+    }
 }
 
 impl CapCtx {
@@ -422,6 +430,7 @@ impl Engine {
                 monitor_gain_target: 0.0,
                 buf: vec![0.0; RING],
                 inbuf: vec![0.0; RING],
+                trigger: std::ptr::null_mut(),
             })),
             parked_monitor: Some(Box::new(OutCtx {
                 lib,
@@ -459,7 +468,7 @@ impl Engine {
                     &props,
                     &OUTPUT_EVENTS,
                     SPA_DIRECTION_OUTPUT,
-                    PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+                    PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS | PW_STREAM_FLAG_TRIGGER,
                 )
                 .map_err(|(_, err)| err)?,
             );
@@ -518,7 +527,12 @@ impl Engine {
     }
 
     fn connect_capture(&mut self) -> Result<(), String> {
-        let ctx = self.parked_capture.take().ok_or("capture busy")?;
+        let mut ctx = self.parked_capture.take().ok_or("capture busy")?;
+        // the source outlives every capture stream (destroyed last)
+        ctx.trigger = self
+            .source
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |n| n.stream);
         let target = match &self.input {
             Some(t) => format!("target.object={}", quote(t)),
             None => String::new(),
