@@ -40,6 +40,7 @@ mkdir -p "$work/config"
 XDG_CONFIG_HOME=$work/config "$bin" --headless --quiet --set neural=true \
   --input sv_neural_test_src --seconds "$secs" > "$work/log" 2>&1 &
 engine=$!
+pids+=($engine)
 sleep 0.5
 # a consumer on the virtual mic, as an app would be
 pw-record --target safyre_voice --rate 48000 --channels 1 --format f32 "$work/out.wav" &

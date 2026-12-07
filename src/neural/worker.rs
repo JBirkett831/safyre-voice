@@ -12,14 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::llvc::{CHUNK, Llvc};
 use super::model_path;
 
 /// Chunks of slack in each ring (≥ 4 required; ~208 ms here).
 pub(crate) const RING_CHUNKS: usize = 16;
-const PARK: Duration = Duration::from_millis(2);
+/// Re-check interval of the test stall hook.
+#[cfg(test)]
+const PARK: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,11 +374,10 @@ fn run(
     mut rx: rtrb::Consumer<Chunk>,
     mut tx: rtrb::Producer<Chunk>,
 ) {
-    try_rt(&shared);
-    if !shared.rt.load(Ordering::Relaxed) && !boost_clock() {
-        eprintln!("neural worker: no CPU boost (utilisation clamp refused)");
-    }
     let mut model: Option<Model> = None;
+    // Priority is raised at the first model load, so a worker that never
+    // runs a model (Natural mode) stays an ordinary sleeping thread.
+    let mut prioritized = false;
     // Key of the last chunk the model processed; any gap resets it.
     let mut prev: Option<u64> = None;
     let mut done = 0u64;
@@ -390,14 +391,25 @@ fn run(
         // Commands are applied between chunks.
         loop {
             match cmds.try_recv() {
-                Ok(c) => done = apply(c, &mut model, &mut prev, &shared),
+                Ok(c) => {
+                    done = apply(c, &mut model, &mut prev, &shared);
+                    if model.is_some() && !prioritized {
+                        prioritized = true;
+                        try_rt(&shared);
+                        if !shared.rt.load(Ordering::Relaxed) && !boost_clock() {
+                            eprintln!("neural worker: no CPU boost (utilisation clamp refused)");
+                        }
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
         let Ok(c) = rx.pop() else {
             shared.caught_up(done);
-            thread::park_timeout(PARK);
+            // no timed wake: every push, command and Drop unparks us, and
+            // the park token is never lost
+            thread::park();
             continue;
         };
         // Stale (the audio side has moved past it) or no model: drop.
