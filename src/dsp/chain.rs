@@ -7,16 +7,21 @@ use super::shifter::{MAX_BLOCK, Shifter};
 use crate::params::Params;
 
 /// Noise gate: opens when the envelope crosses the threshold, closes only
-/// after it has stayed 12 dB below it for 200 ms. The wide hysteresis and
-/// long hold keep soft word endings, fricatives and room reverb tails (in
-/// simulated laptop-mic recordings the old −6 dB / 80 ms gate cut 3–6 %
-/// of the speech frames, this one 0.4–2 %).
+/// after it has stayed 12 dB below it for 200 ms, or after 1 s without
+/// crossing the threshold (a steady background between the two levels
+/// would otherwise hold it open for good). The wide hysteresis and long
+/// hold keep soft word endings, fricatives and room reverb tails (in
+/// simulated laptop-mic recordings it cuts 0.2–1.7 % of the speech
+/// frames, see docs/results.md).
 struct Gate {
     env: Envelope,
     gain: f32,
     open: bool,
     hold: u32,
     hold_len: u32,
+    /// Samples since the envelope was last above the threshold.
+    below: u32,
+    stuck_len: u32,
     att: f32,
     rel: f32,
     thresh: f32,
@@ -30,6 +35,8 @@ impl Gate {
             open: false,
             hold: 0,
             hold_len: (0.2 * sr) as u32,
+            below: 0,
+            stuck_len: sr as u32,
             att: coef(sr, 0.002),
             rel: coef(sr, 0.08),
             thresh: 0.0,
@@ -45,10 +52,19 @@ impl Gate {
         if e > self.thresh {
             self.open = true;
             self.hold = self.hold_len;
-        } else if e < self.thresh * 0.25 {
-            if self.hold > 0 {
-                self.hold -= 1;
-            } else {
+            self.below = 0;
+        } else {
+            self.below = self.below.saturating_add(1);
+            if e < self.thresh * 0.25 {
+                if self.hold > 0 {
+                    self.hold -= 1;
+                } else {
+                    self.open = false;
+                }
+            }
+            // a steady background between the two levels would otherwise
+            // keep the gate open for good
+            if self.below > self.stuck_len {
                 self.open = false;
             }
         }
@@ -407,6 +423,19 @@ mod tests {
         let y = process_offline(SR, &p, &x, 128);
         assert!(analysis::rms(&y[4800..24000]) < 1e-5);
         assert!(analysis::rms(&y[30000..]) > 0.05);
+    }
+
+    #[test]
+    fn gate_closes_on_background_between_its_thresholds() {
+        // speech, then a steady background (envelope about -66 dBFS): above
+        // the close level (12 dB under the -60 dBFS threshold), below the
+        // open one
+        let p = preset("Natural").unwrap();
+        let mut x = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0);
+        x.extend(synth::white(SR, 3.0, 5).iter().map(|v| v * 8e-4));
+        let y = process_offline(SR, &p, &x, 128);
+        let n = x.len();
+        assert!(analysis::rms(&y[n - 48000..]) < 1e-5);
     }
 
     #[test]
