@@ -181,6 +181,7 @@ unsafe extern "C" fn on_capture(data: *mut c_void) {
     if ctx.stream.is_null() {
         return;
     }
+    let _ftz = crate::dsp::DenormalGuard::new();
     let lib = ctx.lib;
     let b = unsafe { (lib.pw_stream_dequeue_buffer)(ctx.stream) };
     if b.is_null() {
