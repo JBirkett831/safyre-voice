@@ -1,0 +1,108 @@
+//! Maps the input F0 to a pitch ratio: fixed semitone shift or a target
+//! median F0, with optional expansion of the intonation range.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PitchMode {
+    /// Shift by a fixed number of semitones.
+    Semitones,
+    /// Move the running median F0 to a target in Hz.
+    Target,
+}
+
+#[derive(Clone, Debug)]
+pub struct Intonation {
+    pub mode: PitchMode,
+    pub semitones: f32,
+    pub target_hz: f32,
+    /// 0 = keep the speaker's intonation range, 0.3 = 30 % wider (in log F0).
+    pub expand: f32,
+    ref_log: f32,
+    tau_s: f32,
+}
+
+pub const SEED_F0: f32 = 120.0;
+
+impl Intonation {
+    pub fn new() -> Self {
+        Intonation {
+            mode: PitchMode::Target,
+            semitones: 7.0,
+            target_hz: 200.0,
+            expand: 0.0,
+            ref_log: SEED_F0.ln(),
+            tau_s: 2.0,
+        }
+    }
+
+    /// Feed one analysed period (voiced) to the running reference.
+    pub fn observe(&mut self, f0: f32, period_s: f32) {
+        if !(40.0..=800.0).contains(&f0) {
+            return;
+        }
+        let k = 1.0 - (-period_s / self.tau_s).exp();
+        self.ref_log += k * (f0.ln() - self.ref_log);
+    }
+
+    /// Running reference F0 of the speaker (Hz).
+    pub fn reference_hz(&self) -> f32 {
+        self.ref_log.exp()
+    }
+
+    /// Pitch ratio (output / input) for an input F0.
+    pub fn ratio(&self, f0: f32) -> f32 {
+        let lf = f0.max(1.0).ln();
+        let dev = (1.0 + self.expand) * (lf - self.ref_log);
+        let centre = match self.mode {
+            PitchMode::Semitones => self.ref_log + self.semitones / 12.0 * std::f32::consts::LN_2,
+            PitchMode::Target => self.target_hz.max(1.0).ln(),
+        };
+        let out = (centre + dev).clamp(60f32.ln(), 600f32.ln());
+        (out - lf).exp().clamp(0.5, 3.0)
+    }
+}
+
+impl Default for Intonation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semitone_mode_without_expand_is_exact() {
+        let mut i = Intonation::new();
+        i.mode = PitchMode::Semitones;
+        i.semitones = 12.0;
+        for f in [90.0, 110.0, 150.0] {
+            assert!((i.ratio(f) - 2.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn target_mode_converges_to_target_median() {
+        let mut i = Intonation::new();
+        i.mode = PitchMode::Target;
+        i.target_hz = 200.0;
+        for _ in 0..2000 {
+            i.observe(105.0, 1.0 / 105.0);
+        }
+        assert!((i.reference_hz() - 105.0).abs() < 1.0);
+        assert!((105.0 * i.ratio(105.0) - 200.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn expand_widens_excursions() {
+        let mut i = Intonation::new();
+        i.mode = PitchMode::Target;
+        i.expand = 0.5;
+        for _ in 0..2000 {
+            i.observe(110.0, 1.0 / 110.0);
+        }
+        let hi = 132.0 * i.ratio(132.0); // +20 % above reference
+        let expected = 200.0 * 1.2f32.powf(1.5);
+        assert!((hi - expected).abs() < 3.0, "{hi} {expected}");
+    }
+}
