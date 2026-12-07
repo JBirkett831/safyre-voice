@@ -1,0 +1,241 @@
+//! User settings, presets and their persistence.
+
+use crate::dsp::intonation::PitchMode;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Params {
+    /// false = bypass (dry voice to the virtual mic).
+    pub enabled: bool,
+    pub pitch_mode: PitchMode,
+    /// Shift in semitones (semitone mode).
+    pub semitones: f32,
+    /// Target median F0 in Hz (target mode).
+    pub target_hz: f32,
+    /// Formant ratio, 1.15 = vocal tract 15 % shorter.
+    pub formant: f32,
+    /// Intonation range expansion, 0 = speaker's own.
+    pub intonation: f32,
+    /// High shelf at 3 kHz in dB.
+    pub brightness_db: f32,
+    /// Low shelf at 250 Hz in dB (negative = less chest).
+    pub body_db: f32,
+    /// Aspiration noise amount 0..1.
+    pub breath: f32,
+    /// De-esser amount 0..1.
+    pub deess: f32,
+    /// Noise gate threshold in dBFS, -80 = off.
+    pub gate_db: f32,
+    pub output_db: f32,
+    pub monitor: bool,
+    pub monitor_db: f32,
+    /// Last chosen preset name ("Custom" after manual edits).
+    pub preset: String,
+    /// PipeWire node.name of the microphone, None = default.
+    pub input_device: Option<String>,
+    /// PipeWire node.name for the monitor, None = default.
+    pub monitor_device: Option<String>,
+    /// Requested graph quantum in frames.
+    pub quantum: u32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        preset("Natural").unwrap()
+    }
+}
+
+pub const PRESETS: [&str; 4] = ["Natural", "Soft", "Bright", "Subtle"];
+
+pub fn preset(name: &str) -> Option<Params> {
+    let base = Params {
+        enabled: true,
+        pitch_mode: PitchMode::Target,
+        semitones: 7.0,
+        target_hz: 200.0,
+        formant: 1.15,
+        intonation: 0.2,
+        brightness_db: 3.0,
+        body_db: -3.0,
+        breath: 0.15,
+        deess: 0.4,
+        gate_db: -55.0,
+        output_db: 0.0,
+        monitor: false,
+        monitor_db: -6.0,
+        preset: "Natural".into(),
+        input_device: None,
+        monitor_device: None,
+        quantum: 128,
+    };
+    let p = match name.to_ascii_lowercase().as_str() {
+        "natural" => base,
+        "soft" => Params {
+            target_hz: 190.0,
+            formant: 1.12,
+            intonation: 0.15,
+            brightness_db: 1.0,
+            body_db: -4.0,
+            breath: 0.35,
+            deess: 0.5,
+            preset: "Soft".into(),
+            ..base
+        },
+        "bright" => Params {
+            target_hz: 215.0,
+            formant: 1.19,
+            intonation: 0.3,
+            brightness_db: 5.0,
+            body_db: -2.0,
+            breath: 0.1,
+            deess: 0.6,
+            preset: "Bright".into(),
+            ..base
+        },
+        "subtle" => Params {
+            target_hz: 175.0,
+            formant: 1.09,
+            intonation: 0.1,
+            brightness_db: 2.0,
+            body_db: -2.0,
+            breath: 0.1,
+            preset: "Subtle".into(),
+            ..base
+        },
+        _ => return None,
+    };
+    Some(p)
+}
+
+impl Params {
+    /// Apply a preset's voice settings, keeping devices, monitor and gate.
+    pub fn apply_preset(&mut self, name: &str) -> bool {
+        let Some(p) = preset(name) else {
+            return false;
+        };
+        *self = Params {
+            enabled: self.enabled,
+            gate_db: self.gate_db,
+            output_db: self.output_db,
+            monitor: self.monitor,
+            monitor_db: self.monitor_db,
+            input_device: self.input_device.clone(),
+            monitor_device: self.monitor_device.clone(),
+            quantum: self.quantum,
+            ..p
+        };
+        true
+    }
+
+    /// Clamp every field into its supported range.
+    pub fn sanitized(mut self) -> Self {
+        fn c(v: f32, lo: f32, hi: f32, d: f32) -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { d }
+        }
+        self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
+        self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
+        self.formant = c(self.formant, 0.85, 1.4, 1.15);
+        self.intonation = c(self.intonation, 0.0, 1.0, 0.2);
+        self.brightness_db = c(self.brightness_db, -6.0, 9.0, 3.0);
+        self.body_db = c(self.body_db, -12.0, 6.0, -3.0);
+        self.breath = c(self.breath, 0.0, 1.0, 0.15);
+        self.deess = c(self.deess, 0.0, 1.0, 0.4);
+        self.gate_db = c(self.gate_db, -80.0, -20.0, -55.0);
+        self.output_db = c(self.output_db, -20.0, 12.0, 0.0);
+        self.monitor_db = c(self.monitor_db, -40.0, 6.0, -6.0);
+        self.quantum = self.quantum.clamp(32, 2048).next_power_of_two();
+        self
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("safyre-voice");
+    }
+    let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".config").join("safyre-voice")
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn load() -> Params {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Params>(&s).ok())
+        .unwrap_or_default()
+        .sanitized()
+}
+
+pub fn save(p: &Params) -> std::io::Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join("settings.json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(p).map_err(std::io::Error::other)?,
+    )?;
+    std::fs::rename(tmp, settings_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_exist_and_are_sane() {
+        for n in PRESETS {
+            let p = preset(n).unwrap();
+            assert_eq!(p.clone().sanitized(), p);
+            assert_eq!(p.preset, n);
+        }
+        assert!(preset("NATURAL").is_some());
+        assert!(preset("nope").is_none());
+    }
+
+    #[test]
+    fn json_roundtrip_and_partial_files() {
+        let mut p = preset("Soft").unwrap();
+        p.input_device = Some("alsa_input.x".into());
+        let s = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Params>(&s).unwrap(), p);
+        let partial: Params = serde_json::from_str(r#"{"formant": 1.2}"#).unwrap();
+        assert_eq!(partial.formant, 1.2);
+        assert_eq!(partial.target_hz, 200.0);
+        let wild = Params {
+            formant: f32::NAN,
+            quantum: 100,
+            ..Params::default()
+        }
+        .sanitized();
+        assert_eq!(wild.formant, 1.15);
+        assert_eq!(wild.quantum, 128);
+    }
+
+    #[test]
+    fn apply_preset_keeps_devices() {
+        let mut p = Params {
+            input_device: Some("mic".into()),
+            monitor: true,
+            ..Params::default()
+        };
+        assert!(p.apply_preset("bright"));
+        assert_eq!(p.input_device.as_deref(), Some("mic"));
+        assert!(p.monitor);
+        assert_eq!(p.preset, "Bright");
+    }
+
+    #[test]
+    fn save_and_load_use_xdg_config_home() {
+        let dir = std::env::temp_dir().join(format!("sv-test-{}", std::process::id()));
+        // SAFETY of set_var: this is the only test touching the environment.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        let p = preset("Bright").unwrap();
+        save(&p).unwrap();
+        assert_eq!(load(), p);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

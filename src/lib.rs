@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod dsp;
+pub mod params;
 pub mod synth;
 
 /// Engine sample rate.

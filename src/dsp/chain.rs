@@ -1,0 +1,369 @@
+//! The full voice chain: high-pass, gate, shifter, tilt, breath, de-esser,
+//! output gain, limiter, plus a dry/wet crossfade for bypass.
+
+use super::filters::{Biquad, Envelope, coef, db_to_lin};
+use super::noise::Noise;
+use super::shifter::{MAX_BLOCK, Shifter};
+use crate::params::Params;
+
+struct Gate {
+    env: Envelope,
+    gain: f32,
+    open: bool,
+    hold: u32,
+    hold_len: u32,
+    att: f32,
+    rel: f32,
+    thresh: f32,
+}
+
+impl Gate {
+    fn new(sr: f32) -> Self {
+        Gate {
+            env: Envelope::new(sr, 0.002, 0.05),
+            gain: 0.0,
+            open: false,
+            hold: 0,
+            hold_len: (0.08 * sr) as u32,
+            att: coef(sr, 0.002),
+            rel: coef(sr, 0.08),
+            thresh: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        if self.thresh <= 0.0 {
+            return x;
+        }
+        let e = self.env.process(x);
+        if e > self.thresh {
+            self.open = true;
+            self.hold = self.hold_len;
+        } else if e < self.thresh * 0.5 {
+            if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.open = false;
+            }
+        }
+        let target = if self.open { 1.0 } else { 0.0 };
+        let c = if self.open { self.att } else { self.rel };
+        self.gain = target + c * (self.gain - target);
+        x * self.gain
+    }
+}
+
+struct Breath {
+    noise: Noise,
+    hp: Biquad,
+    lp: Biquad,
+    env: Envelope,
+    amount: f32,
+}
+
+impl Breath {
+    #[inline]
+    fn process(&mut self, voice: f32) -> f32 {
+        if self.amount <= 0.0 {
+            return voice;
+        }
+        let e = self.env.process(voice);
+        let n = self.lp.process(self.hp.process(self.noise.sample()));
+        voice + self.amount * 0.6 * e * n
+    }
+}
+
+struct DeEsser {
+    hp: Biquad,
+    env_hi: Envelope,
+    env_all: Envelope,
+    amount: f32,
+}
+
+impl DeEsser {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let h = self.hp.process(x);
+        let eh = self.env_hi.process(h);
+        let ea = self.env_all.process(x);
+        if self.amount <= 0.0 {
+            return x;
+        }
+        // sibilance: high band carries more than ~40 % of the envelope
+        let ratio = eh / (0.4 * ea).max(1e-9);
+        if ratio <= 1.0 {
+            return x;
+        }
+        let g = ratio.powf(-self.amount * 1.5);
+        x - (1.0 - g) * h
+    }
+}
+
+struct Limiter {
+    env: Envelope,
+    gain: f32,
+    rel: f32,
+}
+
+const LIMIT: f32 = 0.8;
+const CEILING: f32 = 0.98;
+
+impl Limiter {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let e = self.env.process(x);
+        let target = if e > LIMIT { LIMIT / e } else { 1.0 };
+        if target < self.gain {
+            self.gain = target;
+        } else {
+            self.gain = target + self.rel * (self.gain - target);
+        }
+        let y = x * self.gain;
+        let a = y.abs();
+        if a <= LIMIT {
+            y
+        } else {
+            let k = CEILING - LIMIT;
+            y.signum() * (LIMIT + k * ((a - LIMIT) / k).tanh())
+        }
+    }
+}
+
+/// Meter readings of the last block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meters {
+    pub in_peak: f32,
+    pub out_peak: f32,
+    pub f0_in: f32,
+    pub f0_out: f32,
+    pub voiced: bool,
+    /// Algorithmic latency of the shifter in samples.
+    pub latency: f32,
+}
+
+pub struct Voice {
+    sr: f32,
+    hp: [Biquad; 2],
+    gate: Gate,
+    pub shifter: Shifter,
+    low: Biquad,
+    high: Biquad,
+    breath: Breath,
+    deess: DeEsser,
+    limiter: Limiter,
+    out_gain: f32,
+    wet: f32,
+    wet_target: f32,
+    wet_step: f32,
+    pre: Vec<f32>,
+    shifted: Vec<f32>,
+    pub meters: Meters,
+}
+
+impl Voice {
+    pub fn new(sr: f32, p: &Params) -> Self {
+        let mut v = Voice {
+            sr,
+            hp: [
+                Biquad::highpass(sr, 70.0, 0.54),
+                Biquad::highpass(sr, 70.0, 1.31),
+            ],
+            gate: Gate::new(sr),
+            shifter: Shifter::new(sr),
+            low: Biquad::identity(),
+            high: Biquad::identity(),
+            breath: Breath {
+                noise: Noise::new(0x5afe),
+                hp: Biquad::highpass(sr, 1500.0, 0.707),
+                lp: Biquad::lowpass(sr, 7000.0, 0.707),
+                env: Envelope::new(sr, 0.0005, 0.004),
+                amount: 0.0,
+            },
+            deess: DeEsser {
+                hp: Biquad::highpass(sr, 5000.0, 0.707),
+                env_hi: Envelope::new(sr, 0.001, 0.06),
+                env_all: Envelope::new(sr, 0.001, 0.06),
+                amount: 0.0,
+            },
+            limiter: Limiter {
+                env: Envelope::new(sr, 0.0005, 0.1),
+                gain: 1.0,
+                rel: coef(sr, 0.1),
+            },
+            out_gain: 1.0,
+            wet: 1.0,
+            wet_target: 1.0,
+            wet_step: 1.0 / (0.02 * sr),
+            pre: vec![0.0; MAX_BLOCK],
+            shifted: vec![0.0; MAX_BLOCK],
+            meters: Meters::default(),
+        };
+        v.set_params(p);
+        v.wet = v.wet_target;
+        v
+    }
+
+    /// Update settings. Allocation free (safe on the audio thread).
+    pub fn set_params(&mut self, p: &Params) {
+        let sr = self.sr;
+        let s = &mut self.shifter;
+        s.alpha = p.formant;
+        s.intonation.mode = p.pitch_mode;
+        s.intonation.semitones = p.semitones;
+        s.intonation.target_hz = p.target_hz;
+        s.intonation.expand = p.intonation;
+        self.low
+            .set_coeffs(&Biquad::low_shelf(sr, 250.0, p.body_db));
+        self.high
+            .set_coeffs(&Biquad::high_shelf(sr, 3000.0, p.brightness_db));
+        self.breath.amount = p.breath;
+        self.deess.amount = p.deess;
+        self.gate.thresh = if p.gate_db <= -79.9 {
+            0.0
+        } else {
+            db_to_lin(p.gate_db)
+        };
+        self.out_gain = db_to_lin(p.output_db);
+        self.wet_target = if p.enabled { 1.0 } else { 0.0 };
+    }
+
+    pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
+        assert_eq!(input.len(), output.len());
+        for (i, o) in input.chunks(MAX_BLOCK).zip(output.chunks_mut(MAX_BLOCK)) {
+            self.process_block(i, o);
+        }
+    }
+
+    fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
+        let n = input.len();
+        let mut in_peak = 0.0f32;
+        for (i, &x) in input.iter().enumerate() {
+            in_peak = in_peak.max(x.abs());
+            let y = self.hp[0].process(x);
+            let y = self.hp[1].process(y);
+            self.pre[i] = self.gate.process(y);
+        }
+        self.shifter.process(&self.pre[..n], &mut self.shifted[..n]);
+        let mut out_peak = 0.0f32;
+        for i in 0..n {
+            let mut y = self.shifted[i];
+            y = self.high.process(self.low.process(y));
+            y = self.breath.process(y);
+            y = self.deess.process(y);
+            // dry path is the gated input (no shifter latency)
+            if self.wet != self.wet_target {
+                let d = self.wet_target - self.wet;
+                self.wet += d.clamp(-self.wet_step, self.wet_step);
+            }
+            let mixed = self.wet * y + (1.0 - self.wet) * self.pre[i];
+            let o = self.limiter.process(mixed * self.out_gain);
+            out_peak = out_peak.max(o.abs());
+            output[i] = if o.is_finite() { o } else { 0.0 };
+        }
+        let s = &self.shifter;
+        self.meters = Meters {
+            in_peak,
+            out_peak,
+            f0_in: if s.voiced { s.last_f0_in } else { 0.0 },
+            f0_out: if s.voiced { s.last_f0_out } else { 0.0 },
+            voiced: s.voiced,
+            latency: s.latency_samples,
+        };
+    }
+}
+
+/// Process a whole buffer offline with a given block size.
+pub fn process_offline(sr: f32, p: &Params, x: &[f32], block: usize) -> Vec<f32> {
+    let mut v = Voice::new(sr, p);
+    let mut y = vec![0.0; x.len()];
+    for (i, o) in x.chunks(block.max(1)).zip(y.chunks_mut(block.max(1))) {
+        v.process(i, o);
+    }
+    y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis;
+    use crate::params::{PRESETS, preset};
+    use crate::synth;
+
+    const SR: f32 = 48000.0;
+
+    #[test]
+    fn presets_make_a_female_range_voice_from_male_vowels() {
+        let mut x = vec![];
+        for (fm, f0) in [
+            (synth::MALE_A, 105.0),
+            (synth::MALE_I, 115.0),
+            (synth::MALE_AE, 110.0),
+            (synth::MALE_U, 120.0),
+        ] {
+            x.extend(synth::vowel(SR, f0, &fm, 1.0, 1.0));
+        }
+        for name in PRESETS {
+            let p = preset(name).unwrap();
+            let y = process_offline(SR, &p, &x, 128);
+            let f0 = analysis::f0_stats(SR, &y[48000..]).median;
+            assert!((165.0..=255.0).contains(&f0), "{name}: F0 {f0}");
+            assert!(y.iter().all(|v| v.is_finite() && v.abs() <= CEILING));
+            assert!(analysis::dc(&y).abs() < 1e-3);
+            let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
+            assert!(dl.abs() < 3.0, "{name}: level {dl}");
+        }
+    }
+
+    #[test]
+    fn gate_silences_low_noise_and_keeps_speech() {
+        let p = preset("Natural").unwrap();
+        let mut x: Vec<f32> = synth::white(SR, 0.5, 4).iter().map(|v| v * 0.001).collect();
+        x.extend(synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0));
+        let y = process_offline(SR, &p, &x, 128);
+        assert!(analysis::rms(&y[4800..24000]) < 1e-5);
+        assert!(analysis::rms(&y[30000..]) > 0.05);
+    }
+
+    #[test]
+    fn bypass_passes_the_dry_voice_without_latency() {
+        let mut p = preset("Natural").unwrap();
+        p.enabled = false;
+        p.brightness_db = 0.0;
+        let x = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0);
+        let y = process_offline(SR, &p, &x, 128);
+        // only the gate's 2 ms attack ramp delays the threshold crossing
+        let d = analysis::onset_delay(&x, &y, 0.05).unwrap();
+        assert!((0..100).contains(&d), "{d}");
+        assert!((analysis::f0_stats(SR, &y).median - 110.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn loud_input_is_limited() {
+        let p = preset("Bright").unwrap();
+        let x: Vec<f32> = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0)
+            .iter()
+            .map(|v| v * 3.0)
+            .collect();
+        let y = process_offline(SR, &p, &x, 128);
+        assert!(analysis::peak(&y) <= CEILING);
+    }
+
+    #[test]
+    fn deesser_reduces_sibilance() {
+        let mut p = preset("Natural").unwrap();
+        p.breath = 0.0;
+        let hiss: Vec<f32> = {
+            let mut hp = Biquad::highpass(SR, 6000.0, 0.707);
+            synth::white(SR, 0.5, 8)
+                .iter()
+                .map(|v| hp.process(*v))
+                .collect()
+        };
+        p.deess = 0.0;
+        let a = analysis::rms(&process_offline(SR, &p, &hiss, 128)[9600..]);
+        p.deess = 1.0;
+        let b = analysis::rms(&process_offline(SR, &p, &hiss, 128)[9600..]);
+        assert!(b < a * 0.7, "{a} {b}");
+    }
+}
