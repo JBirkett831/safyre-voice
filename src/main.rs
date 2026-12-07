@@ -76,6 +76,28 @@ fn run(args: &[String]) -> Result<(), String> {
             let (Some(i), Some(o)) = (args.get(1), args.get(2)) else {
                 return Err(USAGE.into());
             };
+            if let Some(m) = opt(args, "--neural") {
+                use safyre_voice::neural::llvc;
+                let mut model = llvc::Llvc::load(Path::new(&m))?;
+                let x = wav::read_mono(Path::new(i), llvc::SR)?;
+                let t0 = std::time::Instant::now();
+                let y = llvc::convert(&mut model, &x);
+                let secs = t0.elapsed().as_secs_f64();
+                if args.iter().any(|a| a == "--native-rate") {
+                    wav::write_mono(Path::new(o), llvc::SR, &y)?;
+                } else {
+                    let y = wav::resample(&y, llvc::SR, SR as u32);
+                    wav::write_mono(Path::new(o), SR as u32, &y)?;
+                }
+                let dur = x.len() as f64 / llvc::SR as f64;
+                println!(
+                    "{i} -> {o} (LLVC {m}): {:.2} s audio in {secs:.2} s, {:.2} ms per 13 ms chunk, {:.1}x real time",
+                    dur,
+                    1000.0 * secs / (x.len() as f64 / llvc::CHUNK as f64).ceil(),
+                    dur / secs
+                );
+                return Ok(());
+            }
             let p = params_for(args)?;
             let block: usize = opt(args, "--block")
                 .map(|b| b.parse().map_err(|_| "bad --block"))

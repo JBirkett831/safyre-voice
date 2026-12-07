@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dsp;
 pub mod eval;
 pub mod gui;
+pub mod neural;
 pub mod params;
 pub mod pw;
 pub mod synth;
