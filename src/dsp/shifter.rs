@@ -8,6 +8,7 @@
 //! preserved by construction). The grain is read `α` times faster than it is
 //! written, which scales the spectral envelope (formants) by `α`.
 
+use super::fft::Fft;
 use super::filters::Biquad;
 use super::intonation::Intonation;
 use super::pitch::PitchTracker;
@@ -23,6 +24,127 @@ const COAST_NCC: f32 = 0.8;
 const COAST_MAX: u32 = 20;
 /// Largest block handled in one go (larger blocks are split).
 pub const MAX_BLOCK: usize = 512;
+/// FFT size of the per-grain envelope warp (grains up to ~40 ms).
+const WN: usize = 2048;
+/// The extra low-frequency formant lift is full below this frequency
+/// (input Hz) and gone above `WARP_HI`, log-interpolated between.
+const WARP_LO: f32 = 600.0;
+const WARP_HI: f32 = 3000.0;
+/// Largest envelope correction per bin (natural log of amplitude, ±12 dB).
+const WARP_MAX_LN: f32 = 1.4;
+
+/// Frequency-dependent formant warp of one grain: its cepstrally smoothed
+/// spectral envelope E is replaced by E(w⁻¹(α·f)), so that after the grain
+/// is resampled by α the output envelope is E(w⁻¹(F)) with
+/// w(f) = r(f)·f, r = α·boost at low frequencies and α at high ones.
+struct Warp {
+    fft: Fft,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    cre: Vec<f32>,
+    cim: Vec<f32>,
+    /// Source (fractional) bin for every output bin 0..=WN/2.
+    src_bin: Vec<f32>,
+    /// (alpha, boost) the table was built for.
+    key: (f32, f32),
+}
+
+impl Warp {
+    fn new() -> Self {
+        Warp {
+            fft: Fft::new(WN),
+            re: vec![0.0; WN],
+            im: vec![0.0; WN],
+            cre: vec![0.0; WN],
+            cim: vec![0.0; WN],
+            src_bin: vec![0.0; WN / 2 + 1],
+            key: (0.0, 0.0),
+        }
+    }
+
+    fn build(&mut self, sr: f32, alpha: f32, boost: f32) {
+        if self.key == (alpha, boost) {
+            return;
+        }
+        self.key = (alpha, boost);
+        let r_lo = alpha * boost;
+        let r_hi = alpha;
+        // r(f) = r_lo (f/LO)^-c between LO and HI  =>  w(f) = K f^(1-c)
+        let c = (r_lo / r_hi).ln() / (WARP_HI / WARP_LO).ln();
+        let k = r_lo * WARP_LO.powf(c);
+        let (w_lo, w_hi) = (r_lo * WARP_LO, r_hi * WARP_HI);
+        for (b, src) in self.src_bin.iter_mut().enumerate() {
+            let target = alpha * b as f32 * sr / WN as f32;
+            let f = if target <= w_lo {
+                target / r_lo
+            } else if target >= w_hi {
+                target / r_hi
+            } else {
+                (target / k).powf(1.0 / (1.0 - c))
+            };
+            *src = f * WN as f32 / sr;
+        }
+    }
+
+    /// Window the input around `centre` (half-width `h_a`), warp its
+    /// envelope, and leave the result centred at WN/2 in `re`.
+    fn grain(&mut self, inp: &[f32], centre: i64, h_a: f32, period: f32) {
+        let hn = h_a.floor() as i64;
+        self.re.fill(0.0);
+        self.im.fill(0.0);
+        let inv = std::f32::consts::PI / h_a;
+        for i in -hn..=hn {
+            let w = 0.5 + 0.5 * (i as f32 * inv).cos();
+            self.re[(WN as i64 / 2 + i) as usize] = w * inp[idx(centre + i)];
+        }
+        self.fft.run(&mut self.re, &mut self.im, false);
+        // real cepstrum of the log magnitude, liftered below ~0.6 period
+        for k in 0..WN {
+            let p = self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            self.cre[k] = 0.5 * (p + 1e-12).ln();
+            self.cim[k] = 0.0;
+        }
+        self.fft.run(&mut self.cre, &mut self.cim, true);
+        let nc = (0.6 * period).clamp(24.0, (WN / 4) as f32) as usize;
+        let taper = nc / 4;
+        for q in 0..WN {
+            let d = q.min(WN - q);
+            let w = if d + taper < nc {
+                1.0
+            } else if d < nc {
+                0.5 + 0.5 * (std::f32::consts::PI * (d + taper - nc) as f32 / taper as f32).cos()
+            } else {
+                0.0
+            };
+            self.cre[q] *= w / WN as f32;
+            self.cim[q] = 0.0;
+        }
+        self.fft.run(&mut self.cre, &mut self.cim, false);
+        // cre now holds the smooth log envelope per bin
+        for b in 0..=WN / 2 {
+            let s = self.src_bin[b];
+            let i = s.floor() as usize;
+            let src = if i < WN / 2 {
+                let fr = s - i as f32;
+                self.cre[i] * (1.0 - fr) + self.cre[i + 1] * fr
+            } else {
+                self.cre[WN / 2]
+            };
+            let g = (src - self.cre[b]).clamp(-WARP_MAX_LN, WARP_MAX_LN).exp();
+            self.re[b] *= g;
+            self.im[b] *= g;
+            if b > 0 && b < WN / 2 {
+                self.re[WN - b] *= g;
+                self.im[WN - b] *= g;
+            }
+        }
+        self.fft.run(&mut self.re, &mut self.im, true);
+        let scale = 1.0 / WN as f32;
+        for v in self.re.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Mark {
@@ -44,6 +166,8 @@ struct Grain {
     voiced: bool,
     f0_in: f32,
     f0_out: f32,
+    /// analysis period (samples), 0 for unvoiced grains
+    period: f32,
 }
 
 pub struct Shifter {
@@ -64,6 +188,10 @@ pub struct Shifter {
     coast: u32,
     /// Formant ratio (1.0 = unchanged, 1.15 = formants 15 % higher).
     pub alpha: f32,
+    /// Extra formant ratio below ~600 Hz (F1 region) on top of `alpha`,
+    /// fading out towards 3 kHz. 1.0 = uniform warp (no FFT work).
+    pub low_boost: f32,
+    warp: Warp,
     /// Analysis grain half-width in periods (1.0 = classic 2-period grain).
     pub grain_periods: f32,
     pub intonation: Intonation,
@@ -100,6 +228,8 @@ impl Shifter {
             last_ncc: 0.0,
             coast: 0,
             alpha: 1.0,
+            low_boost: 1.0,
+            warp: Warp::new(),
             grain_periods: 1.0,
             intonation: Intonation::new(),
             last_f0_in: 0.0,
@@ -303,6 +433,7 @@ impl Shifter {
                 voiced: true,
                 f0_in: f0,
                 f0_out: f0 * beta,
+                period: m.period,
             };
         }
         let h_o = UNVOICED_HALF;
@@ -322,6 +453,7 @@ impl Shifter {
             voiced: false,
             f0_in: 0.0,
             f0_out: 0.0,
+            period: 0.0,
         }
     }
 
@@ -330,12 +462,33 @@ impl Shifter {
         let j0 = ((t_s - g.h_o as f64).ceil() as i64).max(self.n_out);
         let j1 = (t_s + g.h_o as f64).floor() as i64;
         let inv = std::f64::consts::PI / g.h_o as f64;
-        for j in j0..=j1 {
-            let d = j as f64 - t_s;
-            let w = 0.5 + 0.5 * (d * inv).cos();
-            let x = g.centre + d * ratio;
-            let s = self.interp(x);
-            self.out[idx(j)] += g.gain * w as f32 * s;
+        let warped =
+            g.voiced && (self.low_boost - 1.0).abs() > 1e-3 && g.h_a < (WN / 2 - TAPS) as f32;
+        if warped {
+            self.warp.build(self.sr, self.alpha, self.low_boost);
+            self.warp.grain(&self.inp, g.centre as i64, g.h_a, g.period);
+            let mid = (WN / 2) as f64;
+            for j in j0..=j1 {
+                let d = j as f64 - t_s;
+                let s = interp_buf(&self.kernel, &self.warp.re, mid + d * ratio);
+                // the envelope filter spreads the grain a little beyond
+                // its window: fade the outer 20 % instead of cutting
+                let u = (d * inv).abs() / std::f64::consts::PI;
+                let t = if u < 0.8 {
+                    1.0
+                } else {
+                    0.5 + 0.5 * ((u - 0.8) * 5.0 * std::f64::consts::PI).cos()
+                };
+                self.out[idx(j)] += g.gain * t as f32 * s;
+            }
+        } else {
+            for j in j0..=j1 {
+                let d = j as f64 - t_s;
+                let w = 0.5 + 0.5 * (d * inv).cos();
+                let x = g.centre + d * ratio;
+                let s = self.interp(x);
+                self.out[idx(j)] += g.gain * w as f32 * s;
+            }
         }
         let lat = (t_s - g.centre) as f32;
         self.latency_samples += 0.05 * (lat - self.latency_samples);
@@ -363,6 +516,25 @@ impl Shifter {
         }
         acc
     }
+}
+
+/// Band-limited interpolation of a linear buffer (zero outside).
+#[inline]
+fn interp_buf(kernel: &[f32], buf: &[f32], x: f64) -> f32 {
+    let i = x.floor();
+    let frac = x - i;
+    let i = i as i64;
+    let phase = ((frac * PHASES as f64) as usize).min(PHASES - 1);
+    let k = &kernel[phase * TAPS..(phase + 1) * TAPS];
+    let base = i - (TAPS as i64 / 2 - 1);
+    let mut acc = 0.0f32;
+    for (t, kv) in k.iter().enumerate() {
+        let p = base + t as i64;
+        if p >= 0 && (p as usize) < buf.len() {
+            acc += kv * buf[p as usize];
+        }
+    }
+    acc
 }
 
 const TAPS: usize = 16;
@@ -466,6 +638,24 @@ mod tests {
         let b = analysis::formants(SR, &y).unwrap();
         assert!((b.f1 / r.f1 - 1.0).abs() < 0.06, "F1 {r:?} {b:?}");
         assert!((b.f2 / r.f2 - 1.0).abs() < 0.05, "F2 {r:?} {b:?}");
+    }
+
+    #[test]
+    fn low_formants_move_more_than_high_ones() {
+        // α 1.05 everywhere, ×1.25 more below 600 Hz fading out by 3 kHz:
+        // /æ/ F1 660 Hz → ×1.295, F2 1720 Hz → ×1.134
+        let x = synth::vowel(SR, 110.0, &synth::MALE_AE, 1.2, 0.0);
+        let mut s = shifter(0.0, 1.05);
+        s.low_boost = 1.25;
+        let y = run(&mut s, &x, 128);
+        let a = analysis::formants(SR, &x).unwrap();
+        let b = analysis::formants(SR, &y).unwrap();
+        let (r1, r2) = (b.f1 / a.f1, b.f2 / a.f2);
+        assert!((r1 - 1.295).abs() < 0.06, "F1 {a:?} {b:?}");
+        assert!((r2 - 1.134).abs() < 0.04, "F2 {a:?} {b:?}");
+        assert!(analysis::click_count(SR, &y, 14000.0) == 0);
+        let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
+        assert!(dl.abs() < 2.0, "level change {dl} dB");
     }
 
     #[test]

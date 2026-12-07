@@ -16,6 +16,8 @@ pub struct Params {
     pub target_hz: f32,
     /// Formant ratio, 1.15 = vocal tract 15 % shorter.
     pub formant: f32,
+    /// Extra formant lift in the F1 region (×, on top of `formant`).
+    pub low_boost: f32,
     /// Intonation range expansion, 0 = speaker's own.
     pub intonation: f32,
     /// High shelf at 3 kHz in dB.
@@ -56,6 +58,7 @@ pub fn preset(name: &str) -> Option<Params> {
         semitones: 7.0,
         target_hz: 200.0,
         formant: 1.15,
+        low_boost: 1.15,
         intonation: 0.2,
         brightness_db: 3.0,
         body_db: -3.0,
@@ -75,6 +78,7 @@ pub fn preset(name: &str) -> Option<Params> {
         "soft" => Params {
             target_hz: 190.0,
             formant: 1.12,
+            low_boost: 1.12,
             intonation: 0.15,
             brightness_db: 1.0,
             body_db: -4.0,
@@ -97,6 +101,7 @@ pub fn preset(name: &str) -> Option<Params> {
         "subtle" => Params {
             target_hz: 175.0,
             formant: 1.09,
+            low_boost: 1.08,
             intonation: 0.1,
             brightness_db: 2.0,
             body_db: -2.0,
@@ -137,6 +142,7 @@ impl Params {
         self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
         self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
         self.formant = c(self.formant, 0.85, 1.4, 1.15);
+        self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
         self.intonation = c(self.intonation, 0.0, 1.0, 0.2);
         self.brightness_db = c(self.brightness_db, -6.0, 9.0, 3.0);
         self.body_db = c(self.body_db, -12.0, 6.0, -3.0);

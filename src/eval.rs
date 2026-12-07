@@ -735,6 +735,26 @@ impl GroupRow {
     }
 }
 
+/// One line of the per-file measures that need no classifier.
+pub fn file_line(s: &FileStats) -> String {
+    let pct = |v: (f64, f64, usize)| 100.0 * v.0 / v.1.max(1e-12);
+    let doubling = 100.0 * s.doubling.iter().filter(|v| **v > 0.02).count() as f32
+        / s.doubling.len().max(1) as f32;
+    format!(
+        "{}: F0 {:.0}  HNR {:.1} dB  jitter {:.2} %  shimmer {:.1} %  doubling {:.1} %  SHR {:.1} dB  flux {:.2}  ticks {}  >12k {:.0} dB",
+        s.name,
+        med(s.f0s.clone()),
+        med(s.hnr.clone()),
+        pct(s.jit),
+        pct(s.shim),
+        doubling,
+        med(s.shr.clone()),
+        med(s.flux.clone()),
+        s.ticks,
+        s.hf_db
+    )
+}
+
 // ---------------------------------------------------------- driver
 
 fn wavs(dir: &Path) -> Vec<PathBuf> {
@@ -780,6 +800,9 @@ fn load_and_analyze(paths: &[PathBuf]) -> Result<Vec<FileStats>, String> {
 pub struct Models {
     pub full: GenderModel,
     pub timbre: GenderModel,
+    /// The training speakers' measurements (extra reference rows).
+    pub train_male: Vec<FileStats>,
+    pub train_female: Vec<FileStats>,
 }
 
 pub fn train_models(corpus: &Path) -> Result<Models, String> {
@@ -798,6 +821,8 @@ pub fn train_models(corpus: &Path) -> Result<Models, String> {
     Ok(Models {
         full: GenderModel::train(&mf, &ff, &all),
         timbre: GenderModel::train(&mf, &ff, &timbre),
+        train_male: m,
+        train_female: f,
     })
 }
 
@@ -828,7 +853,12 @@ pub fn run(corpus: &Path, p: &Params, out_dir: Option<&Path>) -> Result<String, 
     let mut s = String::new();
     s.push_str(HEADER);
     s.push('\n');
-    for (name, g) in [("real male", &male), ("real female", &female)] {
+    for (name, g) in [
+        ("real male", &male),
+        ("real female", &female),
+        ("train male (seen)", &models.train_male),
+        ("train female (seen)", &models.train_female),
+    ] {
         s.push_str(&group_row(name, g, &models.full, &models.timbre).markdown());
         s.push('\n');
     }

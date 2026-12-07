@@ -16,6 +16,7 @@ usage:
   safyre-voice --eval CORPUS [--preset P] [--set key=value]... [--out DIR]
                                         female/naturalness metrics on real speech
                                         (corpus from scripts/fetch-corpus.sh)
+  safyre-voice --metrics FILE.wav...    HNR, jitter, shimmer, roughness, ticks per file
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
   safyre-voice --bench                  real-time factor of the DSP
   safyre-voice --measure-latency        end-to-end loopback through PipeWire
@@ -109,6 +110,16 @@ fn run(args: &[String]) -> Result<(), String> {
             let out = opt(args, "--out");
             let t = safyre_voice::eval::run(Path::new(dir), &p, out.as_deref().map(Path::new))?;
             print!("{t}");
+            Ok(())
+        }
+        "--metrics" => {
+            for f in &args[1..] {
+                let x = wav::read_mono(Path::new(f), SR as u32)?;
+                println!(
+                    "{}",
+                    safyre_voice::eval::file_line(&safyre_voice::eval::analyze(f, &x))
+                );
+            }
             Ok(())
         }
         "--synth" => {

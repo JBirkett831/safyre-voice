@@ -527,6 +527,14 @@ impl App {
         }
         if self.advanced {
             let p = &mut self.params;
+            ch |= slider(
+                ui,
+                width,
+                "Low formants",
+                &mut p.low_boost,
+                1.0..=1.3,
+                |v| format!("+{:.0} %", (v - 1.0) * 100.0),
+            );
             ch |= slider(ui, width, "Chest", &mut p.body_db, -10.0..=3.0, |v| {
                 format!("{v:+.1} dB")
             });
