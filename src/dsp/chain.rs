@@ -235,6 +235,8 @@ impl Voice {
         let s = &mut self.shifter;
         s.alpha = p.formant;
         s.low_boost = p.low_boost;
+        s.grain_periods = p.grain_periods;
+        s.grain_mix = p.grain_mix;
         s.intonation.mode = p.pitch_mode;
         s.intonation.semitones = p.semitones;
         s.intonation.target_hz = p.target_hz;

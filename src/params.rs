@@ -18,6 +18,10 @@ pub struct Params {
     pub formant: f32,
     /// Extra formant lift in the F1 region (×, on top of `formant`).
     pub low_boost: f32,
+    /// Analysis grain half-width in periods (expert setting).
+    pub grain_periods: f32,
+    /// Grain crossfade delay in periods, 0 = newest grain (expert setting).
+    pub grain_mix: f32,
     /// Intonation range expansion, 0 = speaker's own.
     pub intonation: f32,
     /// High shelf at 3 kHz in dB.
@@ -59,6 +63,8 @@ pub fn preset(name: &str) -> Option<Params> {
         target_hz: 200.0,
         formant: 1.15,
         low_boost: 1.15,
+        grain_periods: 1.0,
+        grain_mix: 0.5,
         intonation: 0.2,
         brightness_db: 3.0,
         body_db: -3.0,
@@ -142,6 +148,8 @@ impl Params {
         self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
         self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
         self.formant = c(self.formant, 0.85, 1.4, 1.15);
+        self.grain_periods = c(self.grain_periods, 0.75, 2.0, 1.0);
+        self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
         self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
         self.intonation = c(self.intonation, 0.0, 1.0, 0.2);
         self.brightness_db = c(self.brightness_db, -6.0, 9.0, 3.0);

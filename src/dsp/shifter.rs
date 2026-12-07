@@ -88,14 +88,17 @@ impl Warp {
 
     /// Window the input around `centre` (half-width `h_a`), warp its
     /// envelope, and leave the result centred at WN/2 in `re`.
-    fn grain(&mut self, inp: &[f32], centre: i64, h_a: f32, period: f32) {
+    fn grain(&mut self, inp: &[f32], centres: (i64, i64, f32), h_a: f32, period: f32) {
+        let (c1, c2, mix) = centres;
         let hn = h_a.floor() as i64;
         self.re.fill(0.0);
         self.im.fill(0.0);
         let inv = std::f32::consts::PI / h_a;
         for i in -hn..=hn {
             let w = 0.5 + 0.5 * (i as f32 * inv).cos();
-            self.re[(WN as i64 / 2 + i) as usize] = w * inp[idx(centre + i)];
+            let a = inp[idx(c1 + i)];
+            let b = inp[idx(c2 + i)];
+            self.re[(WN as i64 / 2 + i) as usize] = w * (a + mix * (b - a));
         }
         self.fft.run(&mut self.re, &mut self.im, false);
         // real cepstrum of the log magnitude, liftered below ~0.6 period
@@ -156,6 +159,9 @@ struct Mark {
 struct Grain {
     /// analysis centre (input sample position)
     centre: f64,
+    /// second analysis centre mixed in with weight `mix` (voiced only)
+    centre2: f64,
+    mix: f32,
     /// analysis half-width
     h_a: f32,
     /// output half-width
@@ -194,6 +200,9 @@ pub struct Shifter {
     warp: Warp,
     /// Analysis grain half-width in periods (1.0 = classic 2-period grain).
     pub grain_periods: f32,
+    /// 0 = newest complete grain; > 0 = constant-delay crossfaded grains
+    /// (see `pick_marks`), extra delay in periods.
+    pub grain_mix: f32,
     pub intonation: Intonation,
     /// F0 of the last voiced analysis grain and of its output (Hz).
     pub last_f0_in: f32,
@@ -231,6 +240,7 @@ impl Shifter {
             low_boost: 1.0,
             warp: Warp::new(),
             grain_periods: 1.0,
+            grain_mix: 0.5,
             intonation: Intonation::new(),
             last_f0_in: 0.0,
             last_f0_out: 0.0,
@@ -413,7 +423,7 @@ impl Shifter {
     fn plan_grain(&self) -> Grain {
         let avail = self.n_in - 3;
         // newest analysis mark whose grain is complete
-        for m in self.marks.iter().rev() {
+        for (ni, m) in self.marks.iter().enumerate().rev() {
             let f0 = self.sr / m.period;
             let beta = self.intonation.ratio(f0);
             let (h_a, h_o, hop) = self.voiced_dims(m.period, beta);
@@ -424,8 +434,11 @@ impl Shifter {
             if (m.pos as f32) < avail as f32 - h_a - 2.5 * m.period {
                 break;
             }
+            let (centre, centre2, mix) = self.pick_marks(ni, h_a, h_o);
             return Grain {
-                centre: m.pos as f64,
+                centre,
+                centre2,
+                mix,
                 h_a,
                 h_o,
                 gain: (self.alpha / beta).sqrt(),
@@ -445,6 +458,8 @@ impl Shifter {
         };
         Grain {
             centre,
+            centre2: centre,
+            mix: 0.0,
             h_a,
             h_o,
             // Hann at 50 % overlap loses ~1.25 dB of noise power
@@ -457,6 +472,42 @@ impl Shifter {
         }
     }
 
+    /// Analysis centre(s) for the next voiced output grain. Default: the
+    /// newest complete mark (lowest latency). With `grain_mix` > 0 the
+    /// output follows the input at a constant delay of h_o + h_a +
+    /// grain_mix·T and crossfades the two marks around that point, so
+    /// consecutive output cycles change smoothly instead of in a
+    /// repeat/skip pattern.
+    fn pick_marks(&self, ni: usize, h_a: f32, h_o: f32) -> (f64, f64, f32) {
+        let newest = self.marks[ni];
+        let c = newest.pos as f64;
+        if self.grain_mix <= 0.0 {
+            return (c, c, 0.0);
+        }
+        let target = self.next_syn - (h_o + h_a + self.grain_mix * newest.period) as f64;
+        if target >= c {
+            return (c, c, 0.0);
+        }
+        let mut k = ni;
+        while k > 0 {
+            let (a, b) = (self.marks[k - 1], self.marks[k]);
+            if (a.pos as f64) <= target {
+                // a gap (new voiced run) between them: no crossfade
+                if (b.pos - a.pos) as f32 > 1.6 * b.period {
+                    return (b.pos as f64, b.pos as f64, 0.0);
+                }
+                let phi = (target - a.pos as f64) / (b.pos - a.pos) as f64;
+                return (a.pos as f64, b.pos as f64, phi as f32);
+            }
+            if (b.pos - a.pos) as f32 > 1.6 * b.period {
+                return (b.pos as f64, b.pos as f64, 0.0);
+            }
+            k -= 1;
+        }
+        let m = self.marks[k].pos as f64;
+        (m, m, 0.0)
+    }
+
     fn add_grain(&mut self, t_s: f64, g: &Grain) {
         let ratio = (g.h_a / g.h_o) as f64;
         let j0 = ((t_s - g.h_o as f64).ceil() as i64).max(self.n_out);
@@ -466,7 +517,12 @@ impl Shifter {
             g.voiced && (self.low_boost - 1.0).abs() > 1e-3 && g.h_a < (WN / 2 - TAPS) as f32;
         if warped {
             self.warp.build(self.sr, self.alpha, self.low_boost);
-            self.warp.grain(&self.inp, g.centre as i64, g.h_a, g.period);
+            self.warp.grain(
+                &self.inp,
+                (g.centre as i64, g.centre2 as i64, g.mix),
+                g.h_a,
+                g.period,
+            );
             let mid = (WN / 2) as f64;
             for j in j0..=j1 {
                 let d = j as f64 - t_s;
@@ -486,7 +542,11 @@ impl Shifter {
                 let d = j as f64 - t_s;
                 let w = 0.5 + 0.5 * (d * inv).cos();
                 let x = g.centre + d * ratio;
-                let s = self.interp(x);
+                let mut s = self.interp(x);
+                if g.mix > 0.0 {
+                    let s2 = self.interp(g.centre2 + d * ratio);
+                    s += g.mix * (s2 - s);
+                }
                 self.out[idx(j)] += g.gain * w as f32 * s;
             }
         }
