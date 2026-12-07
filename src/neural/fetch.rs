@@ -15,11 +15,18 @@ const NOMINAL_BYTES: u64 = 39_000_000;
 /// Download `name`, verify, convert; returns the `.llvc` path.
 pub fn fetch(name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
     if !MODEL_NAMES.contains(&name) {
-        return Err(format!("unknown model '{name}' (expected one of {MODEL_NAMES:?})"));
+        return Err(format!(
+            "unknown model '{name}' (expected one of {MODEL_NAMES:?})"
+        ));
     }
-    let sha = if name == "llvc" { SHA_LLVC } else { SHA_LLVC_NC };
+    let sha = if name == "llvc" {
+        SHA_LLVC
+    } else {
+        SHA_LLVC_NC
+    };
     let url = format!("{BASE}/{name}/G_500000.pth");
-    std::fs::create_dir_all(models_dir()).map_err(|e| format!("create {}: {e}", models_dir().display()))?;
+    std::fs::create_dir_all(models_dir())
+        .map_err(|e| format!("create {}: {e}", models_dir().display()))?;
     let dest = model_path(name);
     fetch_from(&url, sha, &dest, progress)?;
     Ok(dest)
@@ -38,7 +45,10 @@ fn fetch_from(
     dest_llvc: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
-    let stem = dest_llvc.file_stem().and_then(|s| s.to_str()).ok_or("bad destination")?;
+    let stem = dest_llvc
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("bad destination")?;
     let part = dest_llvc.with_file_name(format!("{stem}.pth.part"));
     let _guard = RemoveOnDrop(part.clone());
     let mut child = Command::new("curl")
@@ -72,14 +82,18 @@ fn fetch_from(
         }
         return Err(format!("download failed: {}", msg.trim()));
     }
-    let size = std::fs::metadata(&part).map(|m| m.len()).map_err(|e| format!("{}: {e}", part.display()))?;
+    let size = std::fs::metadata(&part)
+        .map(|m| m.len())
+        .map_err(|e| format!("{}: {e}", part.display()))?;
     progress(size, size);
 
     let mut f = std::fs::File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", part.display()))?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", part.display()))?;
         if n == 0 {
             break;
         }

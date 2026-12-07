@@ -79,8 +79,18 @@ struct Linear {
 }
 
 impl Linear {
-    fn load(t: &mut Tensors, p: &str, n_out: usize, n_in: usize, conv: bool) -> Result<Self, String> {
-        let shape: &[usize] = if conv { &[n_out, n_in, 1] } else { &[n_out, n_in] };
+    fn load(
+        t: &mut Tensors,
+        p: &str,
+        n_out: usize,
+        n_in: usize,
+        conv: bool,
+    ) -> Result<Self, String> {
+        let shape: &[usize] = if conv {
+            &[n_out, n_in, 1]
+        } else {
+            &[n_out, n_in]
+        };
         Ok(Linear {
             w: t.get(&format!("{p}.weight"), shape)?,
             b: t.get(&format!("{p}.bias"), &[n_out])?,
@@ -278,8 +288,8 @@ pub struct Llvc {
     lin1: Linear,
     lin2: Linear,
     norm: [Ln; 3],
-    dec_mem: Vec<f32>, // [13][256]
-    dec_tgt: Vec<f32>, // [13][256]
+    dec_mem: Vec<f32>,  // [13][256]
+    dec_tgt: Vec<f32>,  // [13][256]
     out_conv: Vec<f32>, // [80][512]
     out_buf: Vec<f32>,  // [4][512]
     front: [f32; 2 * L],
@@ -433,7 +443,23 @@ impl Llvc {
             }
         }
 
-        let Scratch { xin, e, h, h2, din, li, mem, tgt, mem_ctx, tgt_ctx, a, t1, ff, frames, mha } = &mut self.sc;
+        let Scratch {
+            xin,
+            e,
+            h,
+            h2,
+            din,
+            li,
+            mem,
+            tgt,
+            mem_ctx,
+            tgt_ctx,
+            a,
+            t1,
+            ff,
+            frames,
+            mha,
+        } = &mut self.sc;
 
         // in_conv: [13][512], ReLU.
         for (c, w) in self.in_conv.chunks_exact(KIN).enumerate() {
@@ -485,7 +511,9 @@ impl Llvc {
         let group2 = |p: &(Vec<f32>, Vec<f32>), x: &[f32], y: &mut [f32]| {
             for f in 0..FRAMES {
                 for o in 0..DEC {
-                    let v = p.1[o] + p.0[2 * o] * x[f * ENC + 2 * o] + p.0[2 * o + 1] * x[f * ENC + 2 * o + 1];
+                    let v = p.1[o]
+                        + p.0[2 * o] * x[f * ENC + 2 * o]
+                        + p.0[2 * o + 1] * x[f * ENC + 2 * o + 1];
                     y[f * DEC + o] = v.max(0.0);
                 }
             }
@@ -618,14 +646,24 @@ mod tests {
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(g.len(), 3 * CHUNK);
-        let worst = y.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let worst = y
+            .iter()
+            .zip(&g)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         assert!(worst < 1e-5, "max diff {worst}");
     }
 
     #[test]
     fn llvc_and_nc_differ() {
-        let (Some(a), Some(b)) = (run("llvc"), run("llvc_nc")) else { return };
-        let d = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let (Some(a), Some(b)) = (run("llvc"), run("llvc_nc")) else {
+            return;
+        };
+        let d = a
+            .iter()
+            .zip(&b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         assert!(d > 1e-3, "outputs identical (max diff {d})");
     }
 

@@ -21,7 +21,9 @@ pub fn read_llvc(path: &Path) -> Result<Vec<Tensor>, String> {
     }
     let mut p = 8usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
-        let s = b.get(p..p.checked_add(n).ok_or_else(bad)?).ok_or_else(bad)?;
+        let s = b
+            .get(p..p.checked_add(n).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
         p += n;
         Ok(s)
     };
@@ -83,13 +85,25 @@ mod tests {
 
     fn sample() -> Vec<Tensor> {
         vec![
-            Tensor { name: "a.weight".into(), shape: vec![2, 3], data: vec![1.0, -2.5, 3.0, 4.0, 0.0, 6.5] },
-            Tensor { name: "b".into(), shape: vec![1], data: vec![0.25] },
+            Tensor {
+                name: "a.weight".into(),
+                shape: vec![2, 3],
+                data: vec![1.0, -2.5, 3.0, 4.0, 0.0, 6.5],
+            },
+            Tensor {
+                name: "b".into(),
+                shape: vec![1],
+                data: vec![0.25],
+            },
         ]
     }
 
     fn tmpdir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("sv-weights-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let d = std::env::temp_dir().join(format!(
+            "sv-weights-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

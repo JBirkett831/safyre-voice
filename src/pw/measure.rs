@@ -12,7 +12,8 @@ use crate::SR;
 use crate::params::Params;
 use crate::synth;
 use std::ffi::{CString, c_void};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,11 @@ struct Emitter {
     long_vowel: Vec<f32>,
     noise: crate::dsp::noise::Noise,
     armed: bool,
+    /// speech stimulus (kind 3): played once, 1 s after the phase starts
+    stim: Vec<f32>,
+    stim_start: Option<usize>,
+    /// time (f64 bits, seconds since t0) the stimulus' first sample is queued
+    stim_t: Arc<AtomicU64>,
 }
 
 struct Recorder {
@@ -43,6 +49,10 @@ struct Recorder {
     peak: Arc<AtomicU32>,
     armed: bool,
     quiet: usize,
+    /// raw capture (kind 3 only), preallocated so the callback never allocates
+    rec: Vec<f32>,
+    rec_on: Arc<AtomicBool>,
+    rec_t0: Arc<AtomicU64>,
 }
 
 static EMIT_EVENTS: pw_stream_events = pw_stream_events {
@@ -98,6 +108,17 @@ unsafe extern "C" fn on_emit(data: *mut c_void) {
                         } else {
                             0.0
                         }
+                    } else if kind == 3 {
+                        if e.stim_start.is_none() {
+                            e.stim_start = Some(e.pos + SR as usize);
+                            let ts = t + i as f64 / SR as f64 + 1.0;
+                            e.stim_t.store(ts.to_bits(), Relaxed);
+                        }
+                        e.pos
+                            .checked_sub(e.stim_start.unwrap())
+                            .and_then(|k| e.stim.get(k))
+                            .copied()
+                            .unwrap_or(0.0)
                     } else if kind == 1 {
                         e.vowel.get(ph).copied().unwrap_or(0.0)
                     } else {
@@ -154,6 +175,13 @@ unsafe extern "C" fn on_record(data: *mut c_void) {
                 } else {
                     &[]
                 };
+                if r.rec_on.load(Relaxed) {
+                    if r.rec.is_empty() {
+                        r.rec_t0.store(t.to_bits(), Relaxed);
+                    }
+                    let room = r.rec.capacity() - r.rec.len();
+                    r.rec.extend_from_slice(&x[..x.len().min(room)]);
+                }
                 let pk = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 let old = f32::from_bits(r.peak.load(Relaxed));
                 r.peak.store(pk.max(old).to_bits(), Relaxed);
@@ -179,8 +207,37 @@ unsafe extern "C" fn on_record(data: *mut c_void) {
     }
 }
 
+/// Delay in ms of `a` (recording) relative to `b` (stimulus): the lag in
+/// 0..=`max_ms` maximising the cross-correlation of their 1 ms RMS envelopes.
+pub fn envelope_lag(a: &[f32], b: &[f32], sr: f32, max_ms: f32) -> f32 {
+    let w = ((sr / 1000.0) as usize).max(1);
+    let env = |x: &[f32]| -> Vec<f32> {
+        x.chunks_exact(w)
+            .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / w as f32).sqrt())
+            .collect()
+    };
+    let (ea, eb) = (env(a), env(b));
+    let mut best = (f32::MIN, 0usize);
+    for lag in 0..=(max_ms as usize) {
+        let c: f32 = ea.iter().skip(lag).zip(&eb).map(|(x, y)| x * y).sum();
+        if c > best.0 {
+            best = (c, lag);
+        }
+    }
+    best.1 as f32 * w as f32 * 1000.0 / sr
+}
+
 /// Run the measurement and print a report. Uses `p` for the voice settings.
-pub fn run(p: &Params) -> Result<(), String> {
+pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
+    let stim = if p.neural {
+        let f = stimulus.ok_or(
+            "the neural voice is measured on speech: pass --stimulus FILE.wav (a sentence; \
+             `scripts/fetch-corpus.sh` downloads a corpus)",
+        )?;
+        Some(crate::wav::read_mono(f, SR as u32)?)
+    } else {
+        None
+    };
     let lib = super::ffi::lib()?;
     let name = CString::new("safyre-voice-latency").unwrap();
     let tl = unsafe { (lib.pw_thread_loop_new)(name.as_ptr(), std::ptr::null()) };
@@ -193,6 +250,11 @@ pub fn run(p: &Params) -> Result<(), String> {
     let emitted = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec_peak = Arc::new(AtomicU32::new(0));
+    let stim_t = Arc::new(AtomicU64::new(0));
+    let rec_on = Arc::new(AtomicBool::new(false));
+    let rec_t0 = Arc::new(AtomicU64::new(0));
+    // 1 s silence, the stimulus, 1.5 s tail
+    let rec_cap = stim.as_ref().map_or(0, |s| s.len() + 5 * SR as usize);
     let mut vowel = synth::vowel(SR, 110.0, &synth::MALE_A, 0.25, 0.0);
     // sharp onset (no fade-in) so the threshold crossing is well defined
     let fade = (0.02 * SR) as usize;
@@ -212,6 +274,9 @@ pub fn run(p: &Params) -> Result<(), String> {
         long_vowel,
         noise: crate::dsp::noise::Noise::new(11),
         armed: false,
+        stim: stim.clone().unwrap_or_default(),
+        stim_start: None,
+        stim_t: stim_t.clone(),
     });
     let mut recorder = Box::new(Recorder {
         c: Common {
@@ -223,6 +288,9 @@ pub fn run(p: &Params) -> Result<(), String> {
         },
         armed: false,
         quiet: 0,
+        rec: Vec::with_capacity(rec_cap),
+        rec_on: rec_on.clone(),
+        rec_t0: rec_t0.clone(),
         peak: rec_peak.clone(),
     });
     let pid = std::process::id();
@@ -291,6 +359,27 @@ pub fn run(p: &Params) -> Result<(), String> {
             p.quantum as f32 / SR * 1000.0,
             engine.shared.quantum.load(Relaxed)
         );
+        if stim.is_some() {
+            ep.enabled = true;
+            engine.update(&ep)?;
+            // let the worker load the model before recording starts
+            std::thread::sleep(Duration::from_millis(2500));
+            rec_on.store(true, Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            kind.store(3, Relaxed);
+            let secs = stim.as_ref().unwrap().len() as f32 / SR + 2.5;
+            std::thread::sleep(Duration::from_secs_f32(secs));
+            rec_on.store(false, Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            println!(
+                "underruns {}  dropped samples {}  ring fill {}",
+                engine.shared.underruns.load(Relaxed),
+                engine.shared.dropped.load(Relaxed),
+                engine.shared.ring_fill.load(Relaxed)
+            );
+            drop(engine);
+            return Ok(());
+        }
         for (label, enabled, k) in [
             ("bypass (dry path, buffering only)", false, 0),
             ("noise bursts (unvoiced path)", true, 0),
@@ -362,5 +451,79 @@ pub fn run(p: &Params) -> Result<(), String> {
         (lib.pw_thread_loop_stop)(tl);
         (lib.pw_thread_loop_destroy)(tl);
     }
-    result
+    result?;
+    if let Some(stim) = stim {
+        let t_stim = f64::from_bits(stim_t.load(Relaxed));
+        let t_rec = f64::from_bits(rec_t0.load(Relaxed));
+        if t_stim == 0.0 || recorder.rec.is_empty() {
+            return Err("no recording captured".into());
+        }
+        // reference: the stimulus placed where it was queued on the
+        // recording's timeline
+        let off = ((t_stim - t_rec) * SR as f64).round().max(0.0) as usize;
+        let mut reference = vec![0.0; off];
+        reference.extend_from_slice(&stim);
+        let ms = envelope_lag(&recorder.rec, &reference, SR, 100.0);
+        println!("neural (speech): {ms:.1} ms");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A few vowel syllables with an amplitude envelope, 48 kHz.
+    fn sentence() -> Vec<f32> {
+        let mut x = vec![0.0; 4800];
+        for (f0, len) in [(110.0, 0.30), (120.0, 0.20), (100.0, 0.40)] {
+            let v = synth::vowel(SR, f0, &synth::MALE_A, len, 0.0);
+            let n = v.len();
+            x.extend(v.iter().enumerate().map(|(i, s)| {
+                let t = i as f32 / n as f32;
+                s * (std::f32::consts::PI * t).sin().powi(2)
+            }));
+            x.extend(vec![0.0; 3600]);
+        }
+        x
+    }
+
+    fn delayed(x: &[f32], ms: f32) -> Vec<f32> {
+        let d = (ms * 48.0) as usize;
+        let mut y = vec![0.0; d];
+        y.extend_from_slice(x);
+        y
+    }
+
+    #[test]
+    fn envelope_lag_finds_delay() {
+        let x = sentence();
+        let lag = envelope_lag(&delayed(&x, 28.0), &x, SR, 100.0);
+        assert!((lag - 28.0).abs() <= 1.0, "lag {lag}");
+    }
+
+    #[test]
+    fn envelope_lag_of_neural_conversion() {
+        let mut p = Params::default();
+        p.neural = true;
+        let m = match crate::neural::load_model_from(&crate::neural::models_dir(), &p.neural_model)
+        {
+            Ok(m) => m,
+            Err(_) => return, // no weights on this machine
+        };
+        let lat = crate::neural::path::NeuralPath::inline(
+            m,
+            crate::neural::path::margin_for_quantum(128),
+        )
+        .latency_samples()
+            / 48.0;
+        let x = sentence();
+        let y = crate::dsp::chain::process_offline(SR, &p, &x, 128).unwrap();
+        let lag = envelope_lag(&delayed(&y, 20.0), &x, SR, 100.0);
+        assert!(
+            (lag - (20.0 + lat)).abs() <= 2.0,
+            "lag {lag}, expected {}",
+            20.0 + lat
+        );
+    }
 }

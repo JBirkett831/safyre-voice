@@ -24,8 +24,12 @@ usage:
   safyre-voice --synth OUT.wav          male test vowels (110 Hz glottal)
   safyre-voice --fetch-model [llvc|llvc_nc]
                                         download + verify + convert an LLVC checkpoint (default llvc)
-  safyre-voice --bench                  real-time factor of the DSP
-  safyre-voice --measure-latency        end-to-end loopback through PipeWire
+  safyre-voice --bench [--set neural=true]
+                                        real-time factor of the DSP; with neural=true also
+                                        the time per model chunk over 60 s of input
+  safyre-voice --measure-latency [--stimulus FILE.wav] [--set neural=true]
+                                        end-to-end loopback through PipeWire; the neural
+                                        voice is measured on a speech file (--stimulus)
 presets: Natural, Soft, Bright, Subtle";
 
 fn main() -> ExitCode {
@@ -203,11 +207,16 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "--bench" => {
             bench();
+            let p = params_for(args)?;
+            if p.neural {
+                bench_neural(&p)?;
+            }
             Ok(())
         }
         "--measure-latency" => {
             let _lock = params::instance_lock()?;
-            safyre_voice::pw::measure::run(&params_for(args)?)
+            let stim = opt(args, "--stimulus");
+            safyre_voice::pw::measure::run(&params_for(args)?, stim.as_deref().map(Path::new))
         }
         "--list-devices" => {
             let d = safyre_voice::devices::list();
@@ -359,4 +368,38 @@ fn bench() {
         worst * 1e6,
         128.0 / SR as f64 * 1e6
     );
+}
+
+/// Time per model chunk (13 ms of audio) over 60 s of input, inline model.
+fn bench_neural(p: &params::Params) -> Result<(), String> {
+    use safyre_voice::neural::llvc::CHUNK;
+    let mut m = safyre_voice::neural::load_model_from(
+        &safyre_voice::neural::models_dir(),
+        &p.neural_model,
+    )?;
+    let mut x = vec![];
+    while x.len() < 60 * 16000 {
+        x.extend(synth::vowel(16000.0, 110.0, &synth::MALE_A, 1.5, 1.0));
+        x.extend(synth::white(16000.0, 0.5, 3).iter().map(|v| v * 0.2));
+    }
+    let (mut sum, mut max, mut n) = (0f64, 0f64, 0usize);
+    let mut y = [0.0f32; CHUNK];
+    for c in x.chunks_exact(CHUNK) {
+        let c: &[f32; CHUNK] = c.try_into().unwrap();
+        let t = std::time::Instant::now();
+        m.process(c, &mut y);
+        let d = t.elapsed().as_secs_f64();
+        sum += d;
+        max = max.max(d);
+        n += 1;
+    }
+    println!(
+        "neural {}: {n} chunks ({:.0} s): mean {:.2} ms, max {:.2} ms per chunk (budget {:.1} ms)",
+        p.neural_model,
+        n as f64 * CHUNK as f64 / 16000.0,
+        sum / n as f64 * 1e3,
+        max * 1e3,
+        CHUNK as f64 / 16.0
+    );
+    Ok(())
 }

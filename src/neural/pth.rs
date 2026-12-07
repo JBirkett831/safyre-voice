@@ -29,12 +29,16 @@ struct Entry {
 }
 
 fn le16(b: &[u8], p: usize) -> Result<usize, String> {
-    let s = b.get(p..p.checked_add(2).ok_or("truncated zip")?).ok_or("truncated zip")?;
+    let s = b
+        .get(p..p.checked_add(2).ok_or("truncated zip")?)
+        .ok_or("truncated zip")?;
     Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
 }
 
 fn le32(b: &[u8], p: usize) -> Result<usize, String> {
-    let s = b.get(p..p.checked_add(4).ok_or("truncated zip")?).ok_or("truncated zip")?;
+    let s = b
+        .get(p..p.checked_add(4).ok_or("truncated zip")?)
+        .ok_or("truncated zip")?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
@@ -71,7 +75,9 @@ fn read_zip(b: &[u8]) -> Result<HashMap<String, Entry>, String> {
         let name = b.get(p + 46..name_end).ok_or("truncated zip")?;
         let name = String::from_utf8(name.to_vec()).map_err(|_| "bad zip entry name")?;
         if method != 0 {
-            return Err(format!("zip entry {name}: compression method {method} not supported"));
+            return Err(format!(
+                "zip entry {name}: compression method {method} not supported"
+            ));
         }
         if flags & 1 != 0 {
             return Err(format!("zip entry {name}: encrypted"));
@@ -89,7 +95,10 @@ fn read_zip(b: &[u8]) -> Result<HashMap<String, Entry>, String> {
         if end > b.len() {
             return Err(format!("zip entry {name}: truncated"));
         }
-        if out.insert(name.clone(), Entry { start, len: csize }).is_some() {
+        if out
+            .insert(name.clone(), Entry { start, len: csize })
+            .is_some()
+        {
             return Err(format!("duplicate zip entry {name}"));
         }
         p = name_end
@@ -166,7 +175,10 @@ impl<'a> Rd<'a> {
     }
     fn line(&mut self) -> Result<&'a str, String> {
         let rest = &self.b[self.p..];
-        let n = rest.iter().position(|&c| c == b'\n').ok_or("truncated pickle")?;
+        let n = rest
+            .iter()
+            .position(|&c| c == b'\n')
+            .ok_or("truncated pickle")?;
         self.p += n + 1;
         std::str::from_utf8(&rest[..n]).map_err(|_| "bad text in pickle".to_string())
     }
@@ -234,7 +246,11 @@ fn reduce(f: V, args: V) -> Result<V, String> {
             if n > 1 && !contiguous {
                 return Err("non-contiguous tensor".into());
             }
-            Ok(V::Tensor(Rc::new(TensorRef { key: key.clone(), offset, shape })))
+            Ok(V::Tensor(Rc::new(TensorRef {
+                key: key.clone(),
+                offset,
+                shape,
+            })))
         }
         _ => Err("unsupported call in pickle".into()),
     }
@@ -370,9 +386,13 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
                     return Err("pickle: bad persistent id".into());
                 };
                 match &t[..] {
-                    [V::Str(tag), V::Global(Glob::FloatStorage), V::Str(key), V::Str(_), V::Int(_)]
-                        if &**tag == "storage" =>
-                    {
+                    [
+                        V::Str(tag),
+                        V::Global(Glob::FloatStorage),
+                        V::Str(key),
+                        V::Str(_),
+                        V::Int(_),
+                    ] if &**tag == "storage" => {
                         st.push(V::Storage(key.clone()));
                     }
                     _ => return Err("pickle: unsupported persistent id (only FloatStorage)".into()),
@@ -411,7 +431,11 @@ fn run_pickle(b: &[u8]) -> Result<V, String> {
             }
             b'N' => st.push(V::None),
             0x89 => st.push(V::Bool),
-            _ => return Err(format!("disallowed pickle opcode 0x{op:02x} at offset {at}")),
+            _ => {
+                return Err(format!(
+                    "disallowed pickle opcode 0x{op:02x} at offset {at}"
+                ));
+            }
         }
     }
 }
@@ -431,7 +455,10 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
     }
     let top = run_pickle(&b[e.start..e.start + e.len])?;
     let V::Dict(top, _) = top else {
-        return Err(format!("checkpoint top level is a {}, not a dict", kind(&top)));
+        return Err(format!(
+            "checkpoint top level is a {}, not a dict",
+            kind(&top)
+        ));
     };
     let mut models = top
         .into_iter()
@@ -467,14 +494,18 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
         }
         let n: usize = t.shape.iter().product(); // checked at build time
         let sname = format!("{prefix}data/{}", t.key);
-        let se = zip.get(&sname).ok_or_else(|| format!("{name}: missing storage {sname}"))?;
+        let se = zip
+            .get(&sname)
+            .ok_or_else(|| format!("{name}: missing storage {sname}"))?;
         let lo = t.offset.checked_mul(4).ok_or("tensor offset overflow")?;
         let hi = t
             .offset
             .checked_add(n)
             .and_then(|x| x.checked_mul(4))
             .ok_or("tensor size overflow")?;
-        budget = budget.checked_sub(n).ok_or("tensors exceed the archive's total size")?;
+        budget = budget
+            .checked_sub(n)
+            .ok_or("tensors exceed the archive's total size")?;
         if hi > se.len {
             return Err(format!("{name}: storage {sname} too small"));
         }
@@ -483,7 +514,11 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        out.push(Tensor { name: name.to_string(), shape: t.shape.clone(), data });
+        out.push(Tensor {
+            name: name.to_string(),
+            shape: t.shape.clone(),
+            data,
+        });
     }
     Ok(out)
 }
@@ -570,7 +605,11 @@ mod tests {
         let t = read_pth_bytes(&z).unwrap();
         assert_eq!(
             t,
-            vec![Tensor { name: "w".into(), shape: vec![2], data: vec![1.5, -2.0] }]
+            vec![Tensor {
+                name: "w".into(),
+                shape: vec![2],
+                data: vec![1.5, -2.0]
+            }]
         );
         // storage too small
         let z = zip(&[("x/data.pkl", 0, &tiny_pickle()), ("x/data/0", 0, &st[..8])]);
@@ -672,8 +711,14 @@ mod tests {
             p.extend(b"h\x07");
         }
         p.extend(b"us.");
-        let mut z2 = zip(&[("x/data.pkl", 0, &p), ("x/data/0", 0, &st), ("x/data/1", 0, &st)]);
-        let cds: Vec<usize> = (0..z2.len() - 4).filter(|&i| z2[i..i + 4] == *b"PK\x01\x02").collect();
+        let mut z2 = zip(&[
+            ("x/data.pkl", 0, &p),
+            ("x/data/0", 0, &st),
+            ("x/data/1", 0, &st),
+        ]);
+        let cds: Vec<usize> = (0..z2.len() - 4)
+            .filter(|&i| z2[i..i + 4] == *b"PK\x01\x02")
+            .collect();
         let off: [u8; 4] = z2[cds[1] + 42..cds[1] + 46].try_into().unwrap();
         z2[cds[2] + 42..cds[2] + 46].copy_from_slice(&off);
         assert!(read_pth_bytes(&z2).unwrap_err().contains("exceed"));
@@ -703,7 +748,10 @@ mod tests {
 
     #[test]
     fn malformed_input_errors_without_panic() {
-        let good = zip(&[("x/data.pkl", 0, &tiny_pickle()), ("x/data/0", 0, &[0u8; 12])]);
+        let good = zip(&[
+            ("x/data.pkl", 0, &tiny_pickle()),
+            ("x/data/0", 0, &[0u8; 12]),
+        ]);
         assert!(read_pth_bytes(&good).is_ok());
         for n in 0..good.len() {
             assert!(read_pth_bytes(&good[..n]).is_err(), "prefix {n}");
@@ -712,7 +760,13 @@ mod tests {
         for n in 0..pk.len() {
             assert!(with_pkl(&pk[..n]).is_err(), "pickle prefix {n}");
         }
-        for junk in [&b"\x80\x02t."[..], b"\x80\x02.", b"\x80\x02h\x00.", b"\x80\x02(u.", b"\x80\x02}(KK\xffs."] {
+        for junk in [
+            &b"\x80\x02t."[..],
+            b"\x80\x02.",
+            b"\x80\x02h\x00.",
+            b"\x80\x02(u.",
+            b"\x80\x02}(KK\xffs.",
+        ] {
             assert!(with_pkl(junk).is_err());
         }
     }
@@ -723,7 +777,10 @@ mod tests {
             let pth = models_dir().join(format!("{name}.pth"));
             let llvc = models_dir().join(format!("{name}.llvc"));
             if !pth.exists() || !llvc.exists() {
-                eprintln!("skipped: {name}.pth/.llvc not in {}", models_dir().display());
+                eprintln!(
+                    "skipped: {name}.pth/.llvc not in {}",
+                    models_dir().display()
+                );
                 continue;
             }
             let a = read_pth(&pth).unwrap();
@@ -733,7 +790,10 @@ mod tests {
                 assert_eq!(x.name, y.name);
                 assert_eq!(x.shape, y.shape, "{}", x.name);
                 assert!(
-                    x.data.iter().zip(&y.data).all(|(p, q)| p.to_bits() == q.to_bits())
+                    x.data
+                        .iter()
+                        .zip(&y.data)
+                        .all(|(p, q)| p.to_bits() == q.to_bits())
                         && x.data.len() == y.data.len(),
                     "{}",
                     x.name

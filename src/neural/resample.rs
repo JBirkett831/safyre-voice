@@ -156,7 +156,9 @@ mod tests {
 
     fn sine(f: f32, n: usize) -> Vec<f32> {
         (0..n)
-            .map(|i| (2.0 * std::f64::consts::PI * f as f64 * i as f64 / 48_000.0 + 0.3).cos() as f32)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * f as f64 * i as f64 / 48_000.0 + 0.3).cos() as f32
+            })
             .collect()
     }
 
