@@ -49,7 +49,7 @@ window 18 ms; higher voices gain more): onsets another ~3 ms sooner.
   used. Duration is preserved automatically in streaming. The crossfade
   replaces the repeat/skip pattern of whole cycles (period-doubling,
   roughness) with a smooth progression.
-* **Grains**: Hann, half-width `h = 0.6·T` (`grain_periods`), widened so
+* **Grains**: Hann, half-width `h = 0.55·T` (`grain_periods`), widened so
   it is never below the hop `T/β` (constant overlap). In the older
   resampling mode (`formant_spectral = false`) the output half-width is
   `h_o = h_a/α`. Every voiced grain has its Hann-weighted mean
