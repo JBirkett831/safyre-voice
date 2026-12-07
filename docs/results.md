@@ -10,16 +10,18 @@ test source and in the recording (median of 8–9 events).
 
 | quantum | bypass (buffering only) | unvoiced (noise burst) | voiced (level step inside a 110 Hz vowel) |
 |--------:|------:|------:|------:|
-| 64      | 1.3 → 0.1 ms | 11.4 → 10.1 ms | 20.8 → 17.4 → 15.9 ms |
-| 128 (default) | 2.7 → 0.1 ms | 11.4 → 8.8 ms | 20.9 → 18.1 → 13.8 ms |
-| 256     | 5.4 → 0.1 ms | 11.4 → 6.2 ms | 22.2 → 18.4 → 13.7 ms |
+| 64      | 1.3 → 0.1 ms | 11.4 → 10.1 → 10.2 ms | 20.8 → 17.4 → 15.9 → 12.1–12.4 ms |
+| 128 (default) | 2.7 → 0.1 ms | 11.4 → 8.8 → 9.0 ms | 20.9 → 18.1 → 13.8 → 11.9–12.0 ms |
+| 256     | 5.4 → 0.1 ms | 11.4 → 6.2 → 6.3 ms | 22.2 → 18.4 → 13.7 → 11.6–11.7 ms |
 
 Voiced column: 82a3c78 → 0e074af (0.75-period grains, grain crossfade) →
-now (triggered virtual mic, see "Round 3" below). Bypass and unvoiced:
+2d7b492 (triggered virtual mic, see "Round 3" below) → now (spectral
+formant warp with 0.6-period grains, "Round 4"; two runs each). Bypass and unvoiced:
 0e074af → now. The test source is a virtual node inside the graph, so
 these numbers exclude the capture device's own period (≈ one quantum with
-a real microphone): with it, 64 / 128 / 256 come to about 17 / 16.5 / 19 ms
-voiced, so 128 stays the default. Algorithmic part: unvoiced grains
+a real microphone): with it, 64 / 128 / 256 come to about 13.5 / 14.7 /
+17 ms voiced, so 64 or 128 are the sensible settings (128 stays the
+default: more headroom against xruns). Algorithmic part: unvoiced grains
 `h_o + h_a` = 256 + 294 samples (11.5 ms); voiced grains about
 `h_o + h_a + 0.5·T`. Because grains are taken from the newest complete input, a larger
 quantum mostly replaces algorithmic delay rather than adding to it.
@@ -300,3 +302,122 @@ both are only raised now.
   output tracker only reports voicing once the shifted pitch dominates its
   window), so the onset delay column is the useful one; real microphone
   and real room still untested.
+
+## Round 4 (2026-12-07): spectral formant warp, faster onsets, review fixes
+
+Same corpus and `--eval`; "before" is 2d7b492 (end of round 3) measured
+again with the round-4 eval code. Eval changes first (reviewer
+findings): *dropouts* now take speech activity from the clean file
+(before the simulated room), onsets that never reach the shifted pitch
+within 40 frames are reported as "failed" instead of being dropped, and
+`--calibrate` scores only sentences it did not tune on (each speaker's
+first three are for tuning), with an uncalibrated row on the same files.
+
+### Before / after (Natural preset)
+
+| | F0 Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | HNR dB | jitter % | shimmer % | SHR dB | doubling % | female % F0+MFCC / MFCC (frames) | ticks/s | onset ms | failed onsets % |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 115 | 4.0 | 91.3 | 378 | 1825 | 2906 | 12.4 | 2.03 | 8.3 | -12.4 | 3.0 | 14 / 28 | 1.71 | – | – |
+| real female | 185 | 2.5 | 5.0 | 554 | 2005 | 3168 | 18.2 | 1.42 | 5.0 | -31.1 | 0.6 | 90 / 81 | 0.93 | – | – |
+| converted, 2d7b492 | 190 | 3.1 | 5.3 | 541 | 2035 | 3192 | 13.2 | 1.45 | 6.2 | -26.4 | 1.3 | 85 / 74 | 0.64 | 24.0 | 2.4 |
+| **converted, now** | 190 | 3.1 | 4.6 | 535 | 2106 | 3266 | 13.6 | 1.55 | 6.1 | -26.4 | 1.2 | 87 / 76 | 0.69 | 21.3 | 1.3 |
+| now, Calm (melody 0) | 191 | 2.9 | 4.2 | 537 | 2114 | 3273 | 13.9 | 1.50 | 6.2 | -26.8 | 1.1 | 88 / 76 | 0.69 | 21.3 | 1.5 |
+| now + "Tune to my voice" (27 held-out sentences per speaker) | 192 | 3.2 | 4.5 | 548 | 2146 | 3318 | 13.7 | 1.53 | 6.0 | -26.6 | 1.2 | 89 / 78 | 0.64 | 21.3 | 1.5 |
+| same 27 sentences without tuning | 190 | 3.1 | 4.6 | 531 | 2102 | 3266 | 13.7 | 1.55 | 6.1 | -26.5 | 1.2 | 87 / 75 | 0.63 | – | – |
+
+Utterance-level female stays 100 % / 99 %. Other presets now (female %
+F0+MFCC / MFCC, F0, HNR): Soft 82/74 % (180 Hz, 12.7 dB), Bright 90/79 %
+(202 Hz, 13.6 dB), Subtle 59/59 % (167 Hz, 13.3 dB).
+Simulated room 30 dB SNR / 0.3 s / −45 dBFS: female 89/81 %, F0<140
+3.3 %, dropouts 1.66 %.
+
+Latency (`--measure-latency`, table at the top): voiced 13.8–15.9 →
+11.6–12.4 ms; quantum 64 is now within 0.3 ms of 128. Offline voiced
+level step (110 Hz vowel, blocks 64/128/256): 14.2/13.6/12.8 →
+12.3/11.5/10.3 ms. `--bench`: real-time factor 0.029 (unchanged),
+worst 128-frame block 0.19–0.49 ms of 2.67 ms (was 0.22–0.34 ms).
+Live (`scripts/live-test.sh`, bdl_a0001): F0 205 Hz, HNR 9.5 dB, jitter
+1.42 %, no xruns or drops (offline same file 204 Hz, 9.6 dB, 1.24 %);
+default devices unchanged, no test nodes left.
+
+### Steps (each measured on the full eval; only kept ones are in the code)
+
+| change | result | kept |
+|---|---|---|
+| grains re-checked for completeness after period smoothing; interpolation margin TAPS/2 | reviewer repro: on fast pitch rises grains read up to 85 samples of stale ring audio; now none (test). ticks 0.64 → 0.61 /s, jitter 1.45 → 1.42 % | yes |
+| formant shift entirely in the per-grain envelope warp (no resampling), ±12 dB limit, 0.75-period grains | HNR 13.2 → 13.9, but F1 541 → 497, F2 2036 → 2261, jitter 1.42 → 1.68 % | (next rows) |
+| same, ±20 dB / ±35 dB limit | F1 531 / 533, F2 2111 / 2095, HNR 13.5 / 13.3, jitter 1.67 % | ±20 dB |
+| + 0.65-period grains | HNR 13.7, jitter 1.62, female 87/76 %, −0.1 T latency | (next) |
+| + log gain smoothed over grains 0.5 / 0.7 | jitter 1.55 / 1.56 %, HNR 13.6 / 13.4 | 0.5 |
+| + 0.6-period grains | same quality (HNR 13.6, jitter 1.55, female 87/76 %), −0.2 T latency vs round 3 | **yes (default)** |
+| + period smoothing 0.85 | jitter 1.52 %, HNR 13.8 | no (small, slower intonation) |
+| + grain crossfade 0.25 T (latency −0.25 T) | HNR 13.1, jitter 1.78 %, doubling 1.5 % | no |
+| resampling mode, crossfade 0.25 T | HNR 12.6, jitter 1.51 % | no |
+| spectral with α 1.12–1.13 (to pull F2 back to the real female) | F2 barely moves (2073–2106), F1 drops to 508–532, female 85–86 % | no |
+| onset YIN down to 4 / **6** / 8 semitones below the learned F0 | onset 21.3 / **21.3** / 24.0 ms, F0<140 4.5 / **4.7** / 5.3 %, HNR 13.0 / 13.1 / 13.2 | 6 |
+| gate: hold counts down whenever below the threshold (reviewer suggestion) | dropouts 30 dB/−45 dBFS room 1.43 → 3.00 %, 20 dB/−45 dBFS 1.20 → 2.62 % (hold 300 ms: 2.69 %), pauses unchanged | no |
+| gate: keep the 12 dB hysteresis, close after **1 s** / 0.5 s without crossing the threshold | 1.66 / 2.32 % and 1.37 / 1.95 %; a steady background between the levels no longer holds the gate open (test) | 1 s |
+| Calm preset (Natural, melody 0) | F0 IQR 2.9 st, HNR 13.9, jitter 1.50, female 88/76 % | yes (Natural stays default) |
+
+Trade-off of the spectral warp: HNR +0.4 dB and female +2 % at the same
+settings, F0<140 and doubling slightly better, 2 ms less voiced latency;
+jitter 1.42 → 1.55 % (real test females 1.42 %, training females
+2.00 %), F2/F3 now 5 %/3 % above the real test females (the resampling
+path read 1.5 %/0.7 % above), ticks 0.61 → 0.69 /s (real female 0.93).
+The resampling path stays available (`--set formant_spectral=false`).
+
+### Latency: why quantum 64 measured more than 128
+
+* Algorithmic: a grain is planned in the block where its first output
+  sample falls, from the input up to that block's end, so its content is
+  `h_o + h_a − U(0, Q)` old: on average Q/2 less with larger quanta
+  (offline 64 vs 128: 0.6 ms). A real microphone adds its own period,
+  which more than pays this back.
+* Standing ring residue: in one baseline run at 64 one quantum stayed
+  queued in the virtual-mic ring for the whole session (ring fill 64,
+  +1.3 ms). It is now dropped after 16 reads (not reproduced since, so
+  that path is untested live).
+* The rest is run-to-run spread of the threshold-crossing measurement
+  (≈ ±1 ms between runs at the same quantum).
+
+### Round 3 room numbers with the corrected dropout metric
+
+The round 3 rooms table counted reverb tails and noise in pauses as
+speech. With activity from the clean file the round 3 gate (−60 dBFS,
+12 dB, 200 ms) cuts 0.18 % (30 dB, 0.3 s, −35 dBFS; was reported 0.36 %),
+1.43 % (−45 dBFS; was 2.06 %) and 0.00 % (20 dB, 0.4 s) of the speech
+frames; pause levels out/in −0.9, −1.0, −1.7 dB (were −3.9, −5.1, 0.0):
+the gate removes little in these rooms because CMU pauses are short and
+the noise tail sits near the threshold. The choice of gate settings is
+unchanged by this.
+
+### Review fixes (round 3 code review)
+
+* Grains could read input that had not arrived (above, first row).
+* The capture callback now triggers the virtual mic even when it got no
+  buffer. During a capture reconnect (input device change) nothing
+  triggers the virtual mic for that moment; consumers see a short gap.
+* "Tune to my voice": the tap ring holds 10.9 s (longer than the 6 s
+  recording), overflow and engine restarts end the recording with a
+  message, a stalled microphone (< 80 % of the expected samples) is
+  reported, analysis runs on a worker thread. Not clicked by a person.
+* Eval: dropouts, failed onsets and held-out calibration (above).
+* Gate stuck open on a steady background between its levels (above).
+
+### Real-time audit (data-thread callbacks)
+
+No allocation (all buffers, FFT tables and the mark queue are sized at
+start; the mark queue now drops its oldest entry instead of growing,
+which could not happen in practice), no logging, no blocking locks
+(settings via `try_lock`; its unlock can be a futex wake if the GUI is
+waiting at that instant), PipeWire calls limited to dequeue/queue,
+`get_time` and `trigger_process`. Denormals are flushed per callback,
+non-finite input is zeroed, non-finite output resets the DSP state.
+
+### Not done / not verified
+
+* The ring-residue drop has not happened in a test since the fix.
+* A real microphone, a real room and a person listening: still untested;
+  all quality numbers are objective proxies on CMU ARCTIC.
+* The Calm preset row was checked in an offscreen meniscus drop
+  (screenshot), not clicked.

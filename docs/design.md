@@ -29,6 +29,9 @@ Fast onsets (live shifter only; offline analysis keeps the plain median):
 a frame with aperiodicity < 0.1 is accepted alone, and while unvoiced a
 second YIN runs on just the newest 5.3 ms + longest lag (~20 ms instead of
 ~29 ms of signal), so the pitch shift starts ~8 ms earlier in a vowel.
+Once the speaker's reference F0 has seen 0.5 s of voicing, that onset
+YIN only searches down to 6 semitones below it (110 Hz speaker: 78 Hz,
+window 18 ms; higher voices gain more): onsets another ~3 ms sooner.
 
 ### Shifter (TD-PSOLA with formant warp)
 * **Analysis marks**: once voiced, the first mark is put on the largest
@@ -46,30 +49,39 @@ second YIN runs on just the newest 5.3 ms + longest lag (~20 ms instead of
   used. Duration is preserved automatically in streaming. The crossfade
   replaces the repeat/skip pattern of whole cycles (period-doubling,
   roughness) with a smooth progression.
-* **Grains**: Hann, analysis half-width `h_a = 0.75·T` (`grain_periods`),
-  widened so the output half-width `h_o = h_a/α` is never below the hop
-  `T/β` (constant overlap). Every voiced grain has its Hann-weighted mean
+* **Grains**: Hann, half-width `h = 0.6·T` (`grain_periods`), widened so
+  it is never below the hop `T/β` (constant overlap). In the older
+  resampling mode (`formant_spectral = false`) the output half-width is
+  `h_o = h_a/α`. Every voiced grain has its Hann-weighted mean
   removed: a grain shorter than two periods, cut at the same glottal phase
   each time, otherwise carries an offset that repeats at the output rate
   (DC plus a sub-harmonic).
-* **Formants**: the grain is resampled by α while being overlap-added,
-  which scales the spectral envelope by α independently of β. On top of
-  that the F1 region gets an extra lift (`low_boost`, ×1.15 in Natural):
-  per grain, FFT (2048) → cepstrally smoothed log envelope E (lifter at
-  0.6·T) → gain E(w⁻¹(α f))/E(f), clamped to ±12 dB, with
-  w(f) = r(f)·f, r = α·boost below 600 Hz, α above 3 kHz, log-interpolated
-  between → inverse FFT. The grain is already complete, so this adds no
-  latency (≈1.2 % of a core). Measured on real speech this is what moves
-  F1 the way real female voices differ from male ones (F1 +47 %, F2/F3
-  +10 % on the same CMU ARCTIC sentences).
+* **Formants** (spectral envelope warp, default): per grain, FFT (2048)
+  → cepstrally smoothed log envelope E (lifter at 0.6·T) → gain
+  E(w⁻¹(f))/E(f), clamped to ±20 dB, with w(f) = r(f)·f, r = α·boost
+  below 600 Hz (`low_boost`, ×1.15 in Natural: the F1 region moves most,
+  as between real male and female voices), α above 3 kHz,
+  log-interpolated between → inverse FFT. The log gains are smoothed 0.5
+  over consecutive voiced grains (the per-grain envelope estimate is
+  noisy and would add jitter). The grain keeps its length and harmonic
+  fine structure; compared with resampling it by α (the round 1–3
+  method, still available) this measured HNR +0.4 dB, female +2 %, and
+  allows shorter grains (−0.2 T latency), at +0.13 pp jitter. The grain
+  is already complete, so the warp adds no latency (≈1.2 % of a core).
+  With `formant_spectral = false` the grain is resampled by α while being
+  overlap-added and the warp only adds the F1 lift (±12 dB).
+  The warped grain's outer 20 % is faded (the envelope filter spreads it).
 * **Unvoiced**: plain 50 %-overlap Hann OLA with fixed 5.3 ms half-width,
   also resampled by α (noise keeps its timing; fricatives get brighter).
-* **Gain**: `sqrt(α/β)` for voiced grains (pulse density ×β, pulse energy
-  ÷α), 1 for unvoiced. Voiced grains are also scaled toward a one-pole
+* **Gain**: `sqrt(1/β)` for voiced grains (pulse density ×β; `sqrt(α/β)`
+  in resampling mode, where pulse energy is ÷α), 1 for unvoiced. Voiced grains are also scaled toward a one-pole
   smoothed grain RMS (shimmer); jumps beyond ±3.5 dB reset it (real level
   changes pass).
-* Latency: about `h_o + h_a + 0.5·T`, ≈ 15.5 ms measured for a 110 Hz
-  voice at quantum 128 (in-graph test source); unvoiced ~9 ms.
+* Latency: about `2h + 0.5·T` minus up to one quantum (a grain is
+  planned in the block where its first output sample falls, from the
+  input up to that block's end, so its content is `h_o + h_a − U(0, Q)`
+  old: smaller quanta cost up to Q/2 on average, which a real
+  microphone's own period more than pays back); see docs/results.md.
 
 ### Intonation map
 `ref` = slow EMA (≈2 s of voiced audio) of input log-F0, seeded at 120 Hz.
@@ -80,7 +92,8 @@ Fixed mode: `out = ref + semitones + (1+expand)(log f0 − ref)`.
 ### Noise gate
 Before the shifter: opens when the input envelope (2 ms / 50 ms) crosses
 the threshold (default −60 dBFS), closes after it has stayed 12 dB below
-the threshold for 200 ms, 80 ms release. Tuned on the corpus with
+the threshold for 200 ms, or after 1 s without crossing the threshold (a
+steady background between the two levels), 80 ms release. Tuned on the corpus with
 simulated laptop-mic rooms (`--eval --room`): the wide hysteresis and
 long hold keep soft word endings and reverb tails.
 
@@ -126,7 +139,21 @@ The window watches stream states and capture progress and restarts the
 engine with back-off (1 → 30 s) after an error or a 2 s stall.
 Requested quantum `node.latency = 128/48000` (configurable). Ring drift
 control: before a read, if more than two quanta are queued the excess is
-dropped; underruns output silence.
+dropped; underruns output silence. The virtual mic is triggered right
+after each capture cycle, so a read normally empties its ring: samples
+still queued after 16 reads in a row (left from start-up or a missed
+trigger; seen once at quantum 64, +1.3 ms for the whole session) are
+dropped. The capture callback triggers the virtual mic even when it got
+no buffer (consumers get silence instead of a missing cycle).
+
+Real-time rules for the data-thread callbacks (audited round 4): no
+allocation (all buffers, FFT tables and the mark queue are sized at
+start; the mark queue drops its oldest entry rather than grow), no
+blocking locks (settings are taken with `try_lock`; a GUI thread
+waiting on that mutex could make the unlock a futex wake, the only
+syscall besides PipeWire's own `trigger_process`/`get_time`), no
+logging, denormals flushed for the callback, non-finite input zeroed,
+non-finite output resets the DSP state.
 
 ## Program modes
 * GUI (default): eframe/egui window, light greyscale like the rest of

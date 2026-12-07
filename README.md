@@ -2,8 +2,8 @@
 
 Live male → feminine voice changer for Linux (PipeWire). It shows up as a
 microphone called **Safyre Voice** that Discord, OBS, browsers and any other
-app can pick. Pure DSP on the CPU (about 1.5 % of one core), no neural
-models, about 14 ms from microphone signal to virtual mic for voiced speech
+app can pick. Pure DSP on the CPU (about 3 % of one core), no neural
+models, about 12 ms from microphone signal to virtual mic for voiced speech
 (plus the microphone's own buffering).
 
 ## Use
@@ -22,8 +22,8 @@ never changed (the virtual mic has `priority.session = 0`).
 Window: the big circle switches the effect on/off (off = your own voice
 passes through, so the virtual mic keeps working). **Tune to my voice**
 listens to you read a sentence (~6 s) and sets the pitch target and
-formant shift for your voice. Presets **Natural**,
-**Soft**, **Bright**, **Subtle**; sliders for pitch (target in Hz or
+formant shift for your voice. Presets **Natural**, **Calm** (Natural
+with your own intonation range), **Soft**, **Bright**, **Subtle**; sliders for pitch (target in Hz or
 semitones), formants, melody (intonation range), breath, brightness and,
 under *More settings*, low formants (extra F1 lift), chest, de-ess, noise
 gate and output level. Only one copy runs at a time; if PipeWire restarts
@@ -56,11 +56,12 @@ pointing at this checkout's release binary (`--remove` undoes it).
   output grains are spaced `T/β`. *Target pitch* mode learns your median F0
   within the first half second and moves it to the target (default 200 Hz),
   so a 100 Hz voice gets ~+12 st and a 130 Hz voice ~+7 st.
-* **Formants**: each grain is resampled by α (default 1.15) while it is
-  added, which moves the vocal-tract resonances up independently of pitch:
-  this is what makes it a woman's voice rather than a sped-up man's. The
-  first formant region is lifted a further ×1.15 (per-grain spectral
-  envelope warp), as in real female voices, where F1 differs most.
+* **Formants**: each pitch period's grain gets its spectral envelope
+  warped upward by α (default 1.15) while its harmonic fine structure
+  stays, which moves the vocal-tract resonances up independently of
+  pitch: this is what makes it a woman's voice rather than a sped-up
+  man's. The first formant region moves a further ×1.15, as in real
+  female voices, where F1 differs most.
 * **Smoothness**: consecutive output cycles crossfade between neighbouring
   input cycles instead of repeating/skipping them, the output period is
   smoothed (no inherited jitter) and cycle-to-cycle level wobble is evened
