@@ -135,6 +135,11 @@ pub struct PitchTracker {
     /// and while unvoiced a second YIN runs on only the newest
     /// `FAST_W` + longest-lag samples, so voicing is found ~8 ms earlier.
     pub fast_onset: bool,
+    /// Lowest F0 the onset YIN looks for (Hz). The shifter sets it a few
+    /// semitones below the speaker's learned F0: the onset window is the
+    /// longest lag plus `FAST_W`, so a narrower lag range finds voicing
+    /// sooner. `F0_MIN` = full range.
+    pub onset_f0_min: f32,
 }
 
 const FAST_APERIODICITY: f32 = 0.1;
@@ -169,6 +174,7 @@ impl PitchTracker {
             aperiodicity: 1.0,
             energy_floor: 1e-4,
             fast_onset: false,
+            onset_f0_min: F0_MIN,
         }
     }
 
@@ -259,10 +265,13 @@ impl PitchTracker {
             && self.filled >= self.ring.len()
         {
             let n = self.frame.len();
-            let short = &self.frame[n - (self.tau_max + FAST_W).min(n)..];
+            let dsr = self.sr / DECIM as f32;
+            let tau_max = ((dsr / self.onset_f0_min.max(F0_MIN)).ceil() as usize)
+                .clamp(self.tau_min + 8, self.tau_max);
+            let short = &self.frame[n - (tau_max + FAST_W).min(n)..];
             let rms = (short.iter().map(|v| v * v).sum::<f32>() / short.len() as f32).sqrt();
             if rms >= self.energy_floor
-                && let Some(r) = yin(short, self.tau_min, self.tau_max, None, &mut self.scratch)
+                && let Some(r) = yin(short, self.tau_min, tau_max, None, &mut self.scratch)
                 && r.aperiodicity < FAST_APERIODICITY
             {
                 raw = Some(r.tau * DECIM as f32);
@@ -310,6 +319,30 @@ mod tests {
 
     fn voiced_f0s(x: &[f32]) -> Vec<f32> {
         track(SR, x).into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn narrow_onset_range_finds_voicing_sooner_and_right() {
+        // silence, then a 110 Hz vowel: samples until the first estimate
+        let mut x = vec![0.0; 9600];
+        x.extend(synth::vowel(SR, 110.0, &synth::MALE_A, 0.3, 0.0));
+        let first = |f0_min: f32| {
+            let mut t = PitchTracker::new(SR);
+            t.fast_onset = true;
+            t.onset_f0_min = f0_min;
+            for (i, c) in x.chunks(HOP).enumerate() {
+                t.push(c);
+                if let Some(f) = t.f0() {
+                    return (i * HOP, f);
+                }
+            }
+            panic!("never voiced");
+        };
+        let (full, f_full) = first(F0_MIN);
+        // speaker reference 110 Hz, 6 semitones below
+        let (narrow, f_narrow) = first(110.0 * 0.707);
+        assert!(narrow < full, "{narrow} vs {full}");
+        assert!((f_full - 110.0).abs() < 2.0 && (f_narrow - 110.0).abs() < 2.0);
     }
 
     #[test]

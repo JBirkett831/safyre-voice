@@ -48,6 +48,11 @@ impl Intonation {
         self.ref_log += k * (f0.ln() - self.ref_log);
     }
 
+    /// Seconds of voicing the reference has seen (saturates at 2 s).
+    pub fn voiced_seconds(&self) -> f32 {
+        self.voiced_s
+    }
+
     /// Running reference F0 of the speaker (Hz).
     pub fn reference_hz(&self) -> f32 {
         self.ref_log.exp()

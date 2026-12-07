@@ -36,6 +36,12 @@ const WARP_HI: f32 = 3000.0;
 const PERIOD_SMOOTH: f32 = 0.8;
 /// Weight of the newest grain in the smoothed grain level (shimmer).
 const LEVEL_SMOOTH: f32 = 0.5;
+/// Voicing (s) after which the onset YIN range follows the speaker.
+const ONSET_LEARN_S: f32 = 0.5;
+/// Lowest F0 the onset YIN looks for, relative to the speaker's reference:
+/// 6 semitones below. CMU ARCTIC: median onset 24.0 -> 21.3 ms, F0<140
+/// 5.5 -> 4.7 % (4 semitones: same delay, HNR -0.2 dB; 8: no gain).
+const ONSET_RANGE: f32 = 0.707;
 /// Largest envelope correction per bin (natural log of amplitude, ±12 dB).
 const WARP_MAX_LN: f32 = 1.4;
 
@@ -311,6 +317,13 @@ impl Shifter {
             self.energy[i] = self.energy_lp.process(x * x);
             self.n_in += 1;
         }
+        // onset YIN: only look a few semitones below the speaker's F0
+        // once it is known (shorter window, voicing found sooner)
+        self.tracker.onset_f0_min = if self.intonation.voiced_seconds() >= ONSET_LEARN_S {
+            self.intonation.reference_hz() * ONSET_RANGE
+        } else {
+            0.0
+        };
         self.tracker.push(input);
         self.update_marks();
         let block_end = self.n_in as f64;
