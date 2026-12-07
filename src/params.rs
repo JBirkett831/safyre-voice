@@ -67,7 +67,7 @@ pub fn preset(name: &str) -> Option<Params> {
         formant: 1.15,
         low_boost: 1.15,
         formant_spectral: true,
-        grain_periods: 0.55,
+        grain_periods: 0.6,
         grain_mix: 0.5,
         intonation: 0.1,
         brightness_db: 3.0,
@@ -158,7 +158,7 @@ impl Params {
         self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
         self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
         self.formant = c(self.formant, 0.85, 1.4, 1.15);
-        self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.55);
+        self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.6);
         self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
         self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
         self.intonation = c(self.intonation, 0.0, 1.0, 0.1);
@@ -216,17 +216,15 @@ pub fn load_checked() -> (Params, Option<String>) {
     }
 }
 
-/// Parse a settings file. The grain length is an expert setting (not in
-/// the window), so an earlier default is moved to the current one: files
-/// from before the spectral formant warp (no `formant_spectral`) kept the
-/// resampling path's 0.75 periods, round 4 files 0.6. An unchanged preset
-/// stays that preset.
+/// Parse a settings file. Files from before the spectral formant warp
+/// (no `formant_spectral`) kept the grain length tuned for the resampling
+/// path (0.75 periods); they move to the spectral path with its own tuned
+/// length, so an unchanged preset stays that preset.
 fn parse(text: &str) -> serde_json::Result<Params> {
     let v: serde_json::Value = serde_json::from_str(text)?;
     let old = v.is_object() && v.get("formant_spectral").is_none();
     let mut p: Params = serde_json::from_value(v)?;
-    let was = |v: f32| (p.grain_periods - v).abs() < 1e-6;
-    if (old && was(0.75)) || was(0.6) {
+    if old && (p.grain_periods - 0.75).abs() < 1e-6 {
         p.grain_periods = preset("Natural").unwrap().grain_periods;
     }
     Ok(p)
@@ -323,9 +321,6 @@ mod tests {
         o.insert("grain_periods".into(), 0.75.into());
         let p = parse(&old.to_string()).unwrap();
         assert_eq!(p, preset("Natural").unwrap());
-        let mut r4 = serde_json::to_value(preset("Calm").unwrap()).unwrap();
-        r4["grain_periods"] = 0.6.into();
-        assert_eq!(parse(&r4.to_string()).unwrap(), preset("Calm").unwrap());
         // an explicit choice in a current file is kept
         let q = Params {
             formant_spectral: false,
