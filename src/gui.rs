@@ -266,7 +266,9 @@ impl App {
         };
         if self.calib.is_some() {
             self.finish_calib();
-        } else if self.calib_job.is_none() {
+        } else if self.calib_job.is_some() {
+            self.calib_msg = Some("Still analysing…".into());
+        } else {
             e.set_tap(true);
             self.calib = Some((Instant::now(), Vec::with_capacity(48000 * 7)));
             self.calib_msg = None;
@@ -287,10 +289,14 @@ impl App {
         // a restarted engine (new streams) is not recording any more
         let Some(e) = self.engine.as_mut().filter(|e| e.tap_ok()) else {
             self.calib = None;
+            let mut msg = "Recording interrupted (audio restarted), try again";
             if let Some(e) = &mut self.engine {
+                if e.tap_overflowed() {
+                    msg = "Recording lost sound (the window was too slow), try again";
+                }
                 e.set_tap(false);
             }
-            self.calib_msg = Some("Recording interrupted (audio restarted), try again".into());
+            self.calib_msg = Some(msg.into());
             return;
         };
         e.read_tap(buf);
@@ -606,6 +612,7 @@ impl App {
                 "Listening… read a sentence ({} s)",
                 CALIB_LEN.saturating_sub(t0.elapsed()).as_secs() + 1
             ),
+            None if self.calib_job.is_some() => "Analysing…".to_string(),
             None => "Tune to my voice".to_string(),
         };
         if pill(

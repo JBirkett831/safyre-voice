@@ -708,6 +708,11 @@ impl Engine {
         self.shared.tap_on.load(Relaxed) && !self.shared.tap_overflow.load(Relaxed)
     }
 
+    /// Tapped samples were lost (the window did not read them in time).
+    pub fn tap_overflowed(&self) -> bool {
+        self.shared.tap_overflow.load(Relaxed)
+    }
+
     /// Append the tapped input that arrived since the last call.
     pub fn read_tap(&mut self, out: &mut Vec<f32>) {
         let k = self.tap.slots();
