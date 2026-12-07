@@ -3,6 +3,7 @@
 pub mod fetch;
 pub mod llvc;
 pub mod pth;
+pub mod resample;
 pub mod weights;
 
 use std::path::PathBuf;
