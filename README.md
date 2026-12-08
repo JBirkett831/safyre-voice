@@ -97,7 +97,7 @@ big core (≈ 26 %).
   Nothing is downloaded without that click / command.
 * **Full / Light** (*More settings*): `llvc` (default) and `llvc_nc`, the
   model's smaller variant without the causal convolution prenet.
-* While it is on, the **tone** sliders (breath, brightness, chest, de-ess,
+* While it is on (and the model is loaded), the **tone** sliders (breath, brightness, chest, de-ess,
   gate, output) still work; the **voice** sliders (pitch, formants,
   melody, low formants), the presets and *Tune to my voice* are greyed
   out, their values kept for when you switch back.

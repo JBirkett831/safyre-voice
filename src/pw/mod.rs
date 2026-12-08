@@ -800,6 +800,12 @@ impl Engine {
         self.worker.shared().margin_quantum.load(Relaxed)
     }
 
+    /// A neural model is installed in the worker or the neural output is
+    /// heard: the voice controls do nothing then.
+    pub fn neural_in_use(&self) -> bool {
+        self.worker.shared().has_model.load(Relaxed) || self.shared.neural.load(Relaxed)
+    }
+
     /// Worst LLVC chunk compute time so far, µs.
     pub fn neural_chunk_us_max(&self) -> u32 {
         self.worker.shared().chunk_us_max.load(Relaxed)

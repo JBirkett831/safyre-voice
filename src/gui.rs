@@ -75,10 +75,11 @@ struct App {
     download: Option<Download>,
     /// Why the last download failed.
     download_err: Option<String>,
+    /// Selected model and whether its file was there at the last check.
+    model_seen: (String, bool),
 }
 
 struct Download {
-    name: String,
     bytes: Arc<AtomicU64>,
     job: std::thread::JoinHandle<Result<PathBuf, String>>,
 }
@@ -90,14 +91,28 @@ struct NeuralUi {
     voice_enabled: bool,
     /// Offer the download button for the chosen model.
     offer_download: bool,
+    /// Say that the neural voice is loading.
+    loading: bool,
 }
 
-fn neural_ui(neural: bool, model_present: bool, downloading: bool) -> NeuralUi {
+/// `in_use`: the engine has a neural model running or the neural output is
+/// heard; `loading`: a model load is pending. With Neural on but no model
+/// yet, the Natural controls stay usable.
+fn neural_ui(
+    neural: bool,
+    model_present: bool,
+    downloading: bool,
+    in_use: bool,
+    loading: bool,
+) -> NeuralUi {
     NeuralUi {
-        voice_enabled: !neural,
+        voice_enabled: !(neural && in_use),
         offer_download: neural && !model_present && !downloading,
+        loading: neural && loading,
     }
 }
+
+const LOADING: &str = "Loading neural voice…";
 
 fn download_progress(bytes: u64) -> String {
     format!("Downloading… {:.1} / 39 MB", bytes as f64 / 1e6)
@@ -201,7 +216,12 @@ impl App {
             calib_job: None,
             download: None,
             download_err: None,
+            model_seen: (String::new(), false),
         };
+        app.model_seen = (
+            app.params.neural_model.clone(),
+            crate::neural::model_path(&app.params.neural_model).exists(),
+        );
         app.start();
         app
     }
@@ -416,15 +436,14 @@ impl App {
         if self.download.is_some() {
             return;
         }
-        let name = self.params.neural_model.clone();
+        let n = self.params.neural_model.clone();
         let bytes = Arc::new(AtomicU64::new(0));
         let b = bytes.clone();
-        let n = name.clone();
         let job = std::thread::spawn(move || {
             crate::neural::fetch::fetch(&n, &mut |got, _total| b.store(got, Relaxed))
         });
         self.download_err = None;
-        self.download = Some(Download { name, bytes, job });
+        self.download = Some(Download { bytes, job });
     }
 
     fn poll_download(&mut self) {
@@ -437,17 +456,38 @@ impl App {
             .join()
             .unwrap_or_else(|_| Err("the download crashed".into()))
         {
+            // loads it unless the window already saw the file appear (a
+            // model switched away from meanwhile loads when chosen)
             Ok(_) => {
-                // a model switched away from meanwhile loads when chosen
-                if self.params.neural
-                    && self.params.neural_model == d.name
-                    && let Some(e) = &self.engine
-                {
-                    e.reload_neural();
-                }
+                self.watch_model();
             }
             Err(err) => self.download_err = Some(format!("Download failed: {err}")),
         }
+    }
+}
+
+/// The selected model's file was missing at the last check and is there
+/// now (a different selection is not an appearance: switching models loads
+/// through the engine's settings update).
+fn model_appeared(seen: &(String, bool), name: &str, present: bool) -> bool {
+    present && seen.0 == name && !seen.1
+}
+
+impl App {
+    /// Loads the selected model when its file appears (a download in this
+    /// window, or `--fetch-model` while it runs). Returns whether the file
+    /// is there.
+    fn watch_model(&mut self) -> bool {
+        let name = &self.params.neural_model;
+        let present = crate::neural::model_path(name).exists();
+        if model_appeared(&self.model_seen, name, present)
+            && self.params.neural
+            && let Some(e) = &self.engine
+        {
+            e.reload_neural();
+        }
+        self.model_seen = (name.clone(), present);
+        present
     }
 }
 
@@ -676,10 +716,19 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, width: f32) {
+        let present = self.watch_model();
+        let (in_use, loading) = self.engine.as_ref().map_or((false, false), |e| {
+            (
+                e.neural_in_use(),
+                e.neural_status().0 == crate::neural::worker::NeuralState::Loading,
+            )
+        });
         let state = neural_ui(
             self.params.neural,
-            crate::neural::model_path(&self.params.neural_model).exists(),
+            present,
             self.download.is_some(),
+            in_use,
+            loading,
         );
         self.neural_switch(ui, width, &state);
 
@@ -872,6 +921,9 @@ impl App {
         }
         if !self.params.neural {
             return;
+        }
+        if state.loading {
+            ui.label(RichText::new(LOADING).small().color(DIM));
         }
         if let Some(d) = &self.download {
             ui.label(
@@ -1076,27 +1128,36 @@ mod tests {
     fn neural_off_keeps_voice_controls_and_offers_nothing() {
         for present in [false, true] {
             for downloading in [false, true] {
-                assert_eq!(
-                    neural_ui(false, present, downloading),
-                    NeuralUi {
-                        voice_enabled: true,
-                        offer_download: false
+                for in_use in [false, true] {
+                    for loading in [false, true] {
+                        assert_eq!(
+                            neural_ui(false, present, downloading, in_use, loading),
+                            NeuralUi {
+                                voice_enabled: true,
+                                offer_download: false,
+                                loading: false,
+                            }
+                        );
                     }
-                );
+                }
             }
         }
     }
 
     #[test]
-    fn neural_on_grays_voice_and_offers_missing_model_once() {
-        let s = neural_ui(true, false, false);
-        assert!(!s.voice_enabled);
+    fn neural_on_grays_voice_only_in_use_and_offers_missing_model_once() {
+        // no model yet: Natural controls usable, download offered
+        let s = neural_ui(true, false, false, false, false);
+        assert!(s.voice_enabled);
         assert!(s.offer_download);
+        // model running: voice controls grayed
+        assert!(!neural_ui(true, true, false, true, false).voice_enabled);
         // present model: nothing to download
-        assert!(!neural_ui(true, true, false).offer_download);
+        assert!(!neural_ui(true, true, false, false, false).offer_download);
         // a download already running: no second button
-        assert!(!neural_ui(true, false, true).offer_download);
-        assert!(!neural_ui(true, false, true).voice_enabled);
+        assert!(!neural_ui(true, false, true, false, false).offer_download);
+        // loading is said
+        assert!(neural_ui(true, true, false, false, true).loading);
     }
 
     fn test_app(p: Params) -> App {
@@ -1118,6 +1179,7 @@ mod tests {
             calib_job: None,
             download: None,
             download_err: None,
+            model_seen: (String::new(), false),
         }
     }
 
@@ -1162,19 +1224,20 @@ mod tests {
         }
         assert!(!t.iter().any(|s| s == NOTE || s == BUTTON));
 
-        // on with a model that is not on disk: note and download offer
+        // on with a model that is not on disk: download offer, and the
+        // Natural controls stay usable (no note)
         let mut app = test_app(Params {
             neural: true,
             neural_model: "no-such-model".into(),
             ..Params::default()
         });
         let t = drawn(&mut app);
-        assert!(t.iter().any(|s| s == NOTE));
+        assert!(!t.iter().any(|s| s == NOTE));
         assert!(t.iter().any(|s| s == BUTTON));
+        assert!(!t.iter().any(|s| s == LOADING));
 
         // downloading: progress instead of the button
         app.download = Some(Download {
-            name: "no-such-model".into(),
             bytes: Arc::new(AtomicU64::new(5_000_000)),
             job: std::thread::spawn(|| Err("test".into())),
         });
@@ -1190,6 +1253,17 @@ mod tests {
         let t = drawn(&mut app);
         assert!(t.iter().any(|s| s == "Download failed: test"), "{t:?}");
         assert!(t.iter().any(|s| s == BUTTON));
+    }
+
+    #[test]
+    fn model_appearance() {
+        let missing = ("llvc".to_string(), false);
+        assert!(model_appeared(&missing, "llvc", true));
+        assert!(!model_appeared(&missing, "llvc", false));
+        // already there: no reload every frame
+        assert!(!model_appeared(&("llvc".into(), true), "llvc", true));
+        // another model chosen: the settings update loads it
+        assert!(!model_appeared(&missing, "llvc_nc", true));
     }
 
     #[test]

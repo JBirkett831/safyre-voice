@@ -187,7 +187,10 @@ virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ b
   primed, then a ~20 ms crossfade; off → crossfade back. A model load or
   Full/Light swap crossfades to the shifter too (no silent gap) and back
   once the new model runs. Voice sliders and
-  presets are disabled (values kept); `Meters.latency` reports the neural
+  presets are disabled (values kept) while a neural model is loaded; with
+  Neural on but no model yet they stay usable and the window offers the
+  download. A model file that appears while the window runs (download,
+  `--fetch-model`) is loaded right away; `Meters.latency` reports the neural
   path's delay; pitch readouts are hidden.
 * Measured (docs/results.md, "Neural mode (LLVC)"): 28 ms end to end at
   quantum 128 (26–27 ms at 64, 30–31 ms at 256), i.e. the path delay +
