@@ -49,7 +49,7 @@ pub struct WorkerShared {
     pub late: AtomicU64,
     /// Worst `Llvc::process` time seen, in µs.
     pub chunk_us_max: AtomicU32,
-    /// Worker got SCHED_FIFO.
+    /// Worker runs real-time (SCHED_FIFO directly or SCHED_RR via rtkit).
     pub rt: AtomicBool,
     /// Last load error. Only touched by the worker and control threads.
     pub error: Mutex<String>,
@@ -330,13 +330,176 @@ fn boost_clock() -> bool {
     false
 }
 
-fn try_rt(shared: &WorkerShared) {
-    let p = SchedParam { sched_priority: 10 };
-    // SAFETY: plain libc calls on the current thread with a valid param.
+/// Real-time priority asked for (direct and through rtkit).
+const RT_PRIO: u32 = 10;
+/// rtkit only serves processes whose RLIMIT_RTTIME is at most its
+/// `RTTimeUSecMax` (200 ms by default). An RT thread that runs this long
+/// without blocking gets SIGXCPU (which ends the program), hence
+/// [`release_rt`] around model loads.
+const RTTIME_US: u64 = 200_000;
+/// Longest wait for `busctl`.
+const RTKIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+const SCHED_OTHER: std::ffi::c_int = 0;
+const SCHED_RR: std::ffi::c_int = 2;
+const SCHED_RESET_ON_FORK: std::ffi::c_int = 0x4000_0000;
+const RLIMIT_RTTIME: std::ffi::c_int = 15;
+
+#[repr(C)]
+struct Rlimit {
+    cur: u64,
+    max: u64,
+}
+
+unsafe extern "C" {
+    fn gettid() -> std::ffi::c_int;
+    fn getrlimit(resource: std::ffi::c_int, r: *mut Rlimit) -> std::ffi::c_int;
+    fn setrlimit(resource: std::ffi::c_int, r: *const Rlimit) -> std::ffi::c_int;
+    fn sched_getscheduler(pid: std::ffi::c_int) -> std::ffi::c_int;
+    fn sched_setscheduler(
+        pid: std::ffi::c_int,
+        policy: std::ffi::c_int,
+        param: *const SchedParam,
+    ) -> std::ffi::c_int;
+}
+
+/// The RLIMIT_RTTIME (soft = hard) to set before asking rtkit: its cap, or
+/// lower if the process already has a lower hard limit (a hard limit can
+/// only be lowered).
+fn rttime_limit(current_max: u64) -> u64 {
+    current_max.min(RTTIME_US)
+}
+
+/// `busctl` arguments for rtkit's MakeThreadRealtimeWithPID.
+fn rtkit_args(pid: u32, tid: u32, prio: u32) -> Vec<String> {
+    [
+        "call",
+        "--system",
+        "org.freedesktop.RealtimeKit1",
+        "/org/freedesktop/RealtimeKit1",
+        "org.freedesktop.RealtimeKit1",
+        "MakeThreadRealtimeWithPID",
+        "ttu",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([pid.to_string(), tid.to_string(), prio.to_string()])
+    .collect()
+}
+
+/// The calling thread's policy without the reset-on-fork flag.
+fn policy() -> std::ffi::c_int {
+    // SAFETY: plain syscall wrapper; pid 0 = the calling thread.
+    unsafe { sched_getscheduler(0) & !SCHED_RESET_ON_FORK }
+}
+
+fn is_rt() -> bool {
+    matches!(policy(), SCHED_FIFO | SCHED_RR)
+}
+
+/// Asks rtkit (system bus, via `busctl`) to make the calling thread
+/// SCHED_RR. Sets RLIMIT_RTTIME first, as rtkit requires.
+#[cfg(not(test))]
+fn rtkit() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut lim = Rlimit { cur: 0, max: 0 };
+    // SAFETY: getrlimit/setrlimit with valid pointers to a repr(C) struct
+    // matching `struct rlimit` (two rlim_t = u64 on 64-bit Linux).
+    unsafe {
+        if getrlimit(RLIMIT_RTTIME, &mut lim) != 0 {
+            return Err("getrlimit failed".into());
+        }
+        let v = rttime_limit(lim.max);
+        if (lim.cur != v || lim.max != v)
+            && setrlimit(RLIMIT_RTTIME, &Rlimit { cur: v, max: v }) != 0
+        {
+            return Err("setrlimit RTTIME failed".into());
+        }
+    }
+    // SAFETY: gettid has no preconditions.
+    let tid = unsafe { gettid() } as u32;
+    let mut child = Command::new("busctl")
+        .args(rtkit_args(std::process::id(), tid, RT_PRIO))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("busctl: {e}"))?;
+    let t = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if t.elapsed() < RTKIT_TIMEOUT => {
+                thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("busctl timed out".into());
+            }
+            Err(e) => return Err(format!("busctl: {e}")),
+        }
+    };
+    if !status.success() {
+        return Err(format!("rtkit refused ({status})"));
+    }
+    if is_rt() {
+        Ok(())
+    } else {
+        Err("rtkit answered but policy unchanged".into())
+    }
+}
+
+/// Tests never touch the system bus or the process limits.
+#[cfg(test)]
+fn rtkit() -> Result<(), String> {
+    Err("not in tests".into())
+}
+
+/// Real-time priority for the calling thread: SCHED_FIFO directly (needs
+/// an rtprio limit), else SCHED_RR through rtkit.
+fn acquire_rt() -> Result<(), String> {
+    let p = SchedParam {
+        sched_priority: RT_PRIO as std::ffi::c_int,
+    };
+    // SAFETY: plain libc call on the current thread with a valid param.
     let r = unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &p) };
-    shared.rt.store(r == 0, Ordering::Relaxed);
-    if r != 0 {
-        eprintln!("neural worker: no real-time priority (error {r}), running at normal priority");
+    if r == 0 {
+        return Ok(());
+    }
+    rtkit().map_err(|e| format!("error {r}; {e}"))
+}
+
+/// Back to SCHED_OTHER (an unprivileged thread may always lower its
+/// policy; rtkit's reset-on-fork flag cannot be cleared, so it is kept).
+fn release_rt() {
+    // SAFETY: plain syscall wrappers on the calling thread (pid 0) with a
+    // valid param.
+    unsafe {
+        let cur = sched_getscheduler(0);
+        if cur < 0 || cur & !SCHED_RESET_ON_FORK == SCHED_OTHER {
+            return;
+        }
+        let p = SchedParam { sched_priority: 0 };
+        sched_setscheduler(0, SCHED_OTHER | (cur & SCHED_RESET_ON_FORK), &p);
+    }
+}
+
+/// Raises the worker after a model (re)load. `first`: say once in the log
+/// what we got.
+fn raise(shared: &WorkerShared, first: bool) {
+    match acquire_rt() {
+        Ok(()) => shared.rt.store(true, Ordering::Relaxed),
+        Err(e) => {
+            shared.rt.store(false, Ordering::Relaxed);
+            let boosted = boost_clock();
+            if first {
+                eprintln!("neural worker: no real-time priority ({e}), running at normal priority");
+                if !boosted {
+                    eprintln!("neural worker: no CPU boost (utilisation clamp refused)");
+                }
+            }
+        }
     }
 }
 
@@ -388,22 +551,26 @@ fn run(
             thread::park_timeout(PARK);
             continue;
         }
-        // Commands are applied between chunks.
+        // Commands are applied between chunks. A load can take far longer
+        // than the RT CPU budget (SIGXCPU), so it runs at normal priority
+        // and real-time priority is asked for again afterwards.
+        let mut applied = false;
         loop {
             match cmds.try_recv() {
                 Ok(c) => {
-                    done = apply(c, &mut model, &mut prev, &shared);
-                    if model.is_some() && !prioritized {
-                        prioritized = true;
-                        try_rt(&shared);
-                        if !shared.rt.load(Ordering::Relaxed) && !boost_clock() {
-                            eprintln!("neural worker: no CPU boost (utilisation clamp refused)");
-                        }
+                    if !applied {
+                        applied = true;
+                        release_rt();
                     }
+                    done = apply(c, &mut model, &mut prev, &shared);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
+        }
+        if applied && model.is_some() {
+            raise(&shared, !prioritized);
+            prioritized = true;
         }
         let Ok(c) = rx.pop() else {
             shared.caught_up(done);
@@ -434,5 +601,37 @@ fn run(
         }
         #[cfg(test)]
         shared.handled.store(c.key + 1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtkit_call_arguments() {
+        assert_eq!(
+            rtkit_args(1234, 1240, 10).join(" "),
+            "call --system org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 \
+             org.freedesktop.RealtimeKit1 MakeThreadRealtimeWithPID ttu 1234 1240 10"
+        );
+    }
+
+    #[test]
+    fn rttime_limit_never_raises_the_hard_limit() {
+        assert_eq!(rttime_limit(u64::MAX), RTTIME_US);
+        assert_eq!(rttime_limit(RTTIME_US + 1), RTTIME_US);
+        assert_eq!(rttime_limit(50_000), 50_000);
+    }
+
+    #[test]
+    fn release_on_a_normal_thread_keeps_it_normal() {
+        thread::spawn(|| {
+            assert!(!is_rt());
+            release_rt();
+            assert_eq!(policy(), SCHED_OTHER);
+        })
+        .join()
+        .unwrap();
     }
 }
