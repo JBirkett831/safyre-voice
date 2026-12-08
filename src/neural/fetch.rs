@@ -39,6 +39,30 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// curl options: a stalled or endless download ends in an error (no
+/// connection in 20 s, under 1 kB/s for 30 s, over 60 MB). An https URL
+/// may only redirect to https (tests use file:// URLs).
+fn curl_args(url: &str) -> Vec<&'static str> {
+    let mut a = vec![
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        "20",
+        "--speed-limit",
+        "1000",
+        "--speed-time",
+        "30",
+        "--max-filesize",
+        "60000000",
+    ];
+    if url.starts_with("https://") {
+        a.extend(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    a
+}
+
 fn fetch_from(
     url: &str,
     sha256: &str,
@@ -52,7 +76,8 @@ fn fetch_from(
     let part = dest_llvc.with_file_name(format!("{stem}.pth.part"));
     let _guard = RemoveOnDrop(part.clone());
     let mut child = Command::new("curl")
-        .args(["--fail", "--location", "--silent", "--show-error", "-o"])
+        .args(curl_args(url))
+        .arg("-o")
         .arg(&part)
         .arg(url)
         .stdout(Stdio::null())
@@ -147,6 +172,22 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dst);
+    }
+
+    #[test]
+    fn curl_args_bound_the_download() {
+        let a = curl_args(&format!("{BASE}/llvc/G_500000.pth")).join(" ");
+        for want in [
+            "--connect-timeout 20",
+            "--speed-limit 1000 --speed-time 30",
+            "--max-filesize 60000000",
+            "--proto =https --proto-redir =https",
+        ] {
+            assert!(a.contains(want), "{want} missing: {a}");
+        }
+        // local test files keep working
+        let f = curl_args("file:///tmp/x.pth").join(" ");
+        assert!(f.contains("--speed-time 30") && !f.contains("--proto"));
     }
 
     #[test]
