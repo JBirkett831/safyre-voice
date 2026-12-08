@@ -411,7 +411,12 @@ impl Voice {
     /// or a crossfade of the two. With the neural voice off and faded out
     /// this is exactly the shifter (no extra arithmetic).
     fn run_sources(&mut self, n: usize) {
-        let want = self.neural_on && self.neural.as_ref().is_some_and(|p| p.ready());
+        // during a model swap the shifter covers instead of a silent gap
+        let want = self.neural_on
+            && self
+                .neural
+                .as_ref()
+                .is_some_and(|p| p.ready() && !p.loading());
         // keep feeding while neural is still audible (fading out)
         let feed = want || self.nmix > 0.0;
         let mut primed = false;
@@ -860,6 +865,67 @@ mod neural_tests {
             v.process(i, o);
         }
         assert_eq!(crate::neural::test_alloc::count() - before, 0);
+    }
+
+    /// A model swap fades to the shifter (audible) instead of a silent
+    /// gap, and back to neural once the new model runs.
+    #[test]
+    fn swap_keeps_shifter_audible() {
+        use crate::neural::worker::{NeuralState, Worker};
+        use std::sync::atomic::Ordering;
+        let (w, e) = Worker::spawn();
+        let sh = w.shared();
+        w.load_identity();
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() {
+                assert!(t.elapsed().as_secs() < 10, "timed out: {what}");
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        };
+        wait("identity", &|| {
+            sh.state() == NeuralState::Ready && !sh.loading.load(Ordering::Acquire)
+        });
+        let mut p = preset("Natural").unwrap();
+        p.gate_db = -80.0;
+        p.neural = true;
+        let mut v = Voice::new(SR, &p);
+        v.attach_neural(NeuralPath::worker(e, margin_for_quantum(128)));
+        let x = male_speech(2.0);
+        let mut y = vec![0.0; 128];
+        let mut blocks = x.chunks(128).cycle();
+        // paced so the worker keeps up: neural becomes what's heard
+        for _ in 0..200 {
+            v.process(blocks.next().unwrap(), &mut y);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(v.meters.neural);
+        // the load stays pending while the worker is stalled
+        sh.stall.store(true, Ordering::Release);
+        w.load_identity();
+        let mut silent_run = 0usize;
+        let mut run_now = 0usize;
+        for _ in 0..200 {
+            v.process(blocks.next().unwrap(), &mut y);
+            if y.iter().all(|&s| s == 0.0) {
+                run_now += 1;
+                silent_run = silent_run.max(run_now);
+            } else {
+                run_now = 0;
+            }
+        }
+        assert!(!v.meters.neural, "neural still heard during the swap");
+        assert!(silent_run < 3, "{silent_run} silent blocks during the swap");
+        sh.stall.store(false, Ordering::Release);
+        wait("swap", &|| {
+            sh.state() == NeuralState::Ready && !sh.loading.load(Ordering::Acquire)
+        });
+        for _ in 0..200 {
+            v.process(blocks.next().unwrap(), &mut y);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(v.meters.neural, "neural not back after the swap");
+        assert_eq!(sh.late.load(Ordering::Relaxed), 0);
     }
 
     #[test]

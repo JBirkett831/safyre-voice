@@ -184,7 +184,9 @@ virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ b
   The schedule never shifts, so recovery is just the next on-time chunk,
   faded in over 2 ms. The window shows the count like dropped samples.
 * **Switching**: on → the shifter keeps playing until the neural path is
-  primed, then a ~20 ms crossfade; off → crossfade back. Voice sliders and
+  primed, then a ~20 ms crossfade; off → crossfade back. A model load or
+  Full/Light swap crossfades to the shifter too (no silent gap) and back
+  once the new model runs. Voice sliders and
   presets are disabled (values kept); `Meters.latency` reports the neural
   path's delay; pitch readouts are hidden.
 * Measured (docs/results.md, "Neural mode (LLVC)"): 28 ms end to end at

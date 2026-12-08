@@ -156,6 +156,12 @@ impl NeuralPath {
         self.shared.has_model.load(Ordering::Acquire)
     }
 
+    /// A model load or swap is pending (or the worker is catching up after
+    /// one): the output would be a silent gap. Wait-free.
+    pub fn loading(&self) -> bool {
+        self.shared.loading.load(Ordering::Acquire)
+    }
+
     /// 48 kHz in, 48 kHz out (same length). Returns true when every sample
     /// of `y48` is neural-path output (including faded silence while
     /// starving); false while priming. A false block is all zeros, except
