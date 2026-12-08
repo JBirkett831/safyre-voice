@@ -157,6 +157,69 @@ impl Limiter {
     }
 }
 
+/// Speech level the auto level aims for (active speech RMS, dBFS): a
+/// normal headset microphone level. Call apps treat a much quieter voice as
+/// background: their noise suppression and voice detection cut word ends
+/// and their own gain pumps the leftovers ("choppy", "compressed").
+const LEVEL_TARGET_DB: f32 = -23.0;
+/// Most the auto level raises a quiet microphone (it never lowers).
+const LEVEL_MAX_DB: f32 = 24.0;
+/// Below this the signal is not speech (and leaves the level alone).
+const LEVEL_FLOOR_DB: f32 = -55.0;
+
+/// Auto level: measures the speech level (only while someone speaks) and
+/// slowly raises the voice to `LEVEL_TARGET_DB`. The gain only moves during
+/// speech, so pauses and background are never pumped up.
+struct Leveler {
+    /// Short envelope (speech detector).
+    env: Envelope,
+    /// Mean speech power (τ 1.5 s), 0 until speech was heard.
+    power: f32,
+    power_k: f32,
+    gain: f32,
+    gain_k: f32,
+    on: bool,
+}
+
+impl Leveler {
+    fn new(sr: f32) -> Self {
+        Leveler {
+            env: Envelope::new(sr, 0.005, 0.05),
+            power: 0.0,
+            power_k: coef(sr, 1.5),
+            gain: 1.0,
+            gain_k: coef(sr, 0.5),
+            on: true,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let e = self.env.process(x);
+        if e > db_to_lin(LEVEL_FLOOR_DB) {
+            let p = x * x;
+            self.power = if self.power == 0.0 {
+                p.max(1e-9)
+            } else {
+                p + self.power_k * (self.power - p)
+            };
+            let target = if self.on {
+                (db_to_lin(LEVEL_TARGET_DB) / self.power.sqrt()).clamp(1.0, db_to_lin(LEVEL_MAX_DB))
+            } else {
+                1.0
+            };
+            self.gain = target + self.gain_k * (self.gain - target);
+        }
+        x * self.gain
+    }
+
+    fn reset(&mut self) {
+        self.env.value = 0.0;
+        self.power = 0.0;
+        self.gain = 1.0;
+    }
+}
+
 /// Meter readings of the last block.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Meters {
@@ -191,6 +254,7 @@ pub struct Voice {
     breath: Breath,
     deess: DeEsser,
     limiter: Limiter,
+    leveler: Leveler,
     out_gain: f32,
     wet: f32,
     wet_target: f32,
@@ -249,6 +313,7 @@ impl Voice {
                 gain: 1.0,
                 rel: coef(sr, 0.1),
             },
+            leveler: Leveler::new(sr),
             out_gain: 1.0,
             wet: 1.0,
             wet_target: 1.0,
@@ -294,6 +359,7 @@ impl Voice {
             db_to_lin(p.gate_db)
         };
         self.out_gain_target = db_to_lin(p.output_db);
+        self.leveler.on = p.auto_level;
         self.wet_target = if p.enabled { 1.0 } else { 0.0 };
         self.neural_on = p.neural;
     }
@@ -336,6 +402,7 @@ impl Voice {
         self.deess.env_all.value = 0.0;
         self.limiter.env.value = 0.0;
         self.limiter.gain = 1.0;
+        self.leveler.reset();
         // the neural path re-primes (shifter covers meanwhile)
         if let Some(np) = self.neural.as_mut() {
             np.stop();
@@ -378,7 +445,9 @@ impl Voice {
                 self.wet += d.clamp(-self.wet_step, self.wet_step);
             }
             let mixed = self.wet * y + (1.0 - self.wet) * self.pre[i];
-            let o = self.limiter.process(mixed * self.out_gain);
+            let o = self
+                .limiter
+                .process(self.leveler.process(mixed) * self.out_gain);
             out_peak = out_peak.max(o.abs());
             output[i] = if o.is_finite() {
                 o
@@ -607,6 +676,53 @@ mod tests {
         assert!(later > before * 3.0, "{before} -> {later}");
     }
 
+    /// Active speech level (dBFS) of the last second.
+    fn last_second_db(y: &[f32]) -> f32 {
+        analysis::active_level_db(SR, &y[y.len() - 48000..])
+    }
+
+    fn scaled(x: &[f32], k: f32) -> Vec<f32> {
+        x.iter().map(|v| v * k).collect()
+    }
+
+    #[test]
+    fn auto_level_raises_a_quiet_microphone_to_call_level() {
+        let p = preset("Natural").unwrap();
+        let v = synth::vowel(SR, 110.0, &synth::MALE_A, 4.0, 1.0);
+        let k = db_to_lin(-45.0) / db_to_lin(analysis::active_level_db(SR, &v));
+        let x = scaled(&v, k);
+        let y = process_offline(SR, &p, &x, 128).unwrap();
+        let out = last_second_db(&y);
+        assert!((out - LEVEL_TARGET_DB).abs() < 2.0, "{out} dBFS");
+    }
+
+    #[test]
+    fn auto_level_never_lowers_a_loud_voice_or_works_when_off() {
+        let mut p = preset("Natural").unwrap();
+        let v = synth::vowel(SR, 110.0, &synth::MALE_A, 3.0, 1.0);
+        for (in_db, on) in [(-15.0, true), (-45.0, false)] {
+            p.auto_level = on;
+            let k = db_to_lin(in_db) / db_to_lin(analysis::active_level_db(SR, &v));
+            let x = scaled(&v, k);
+            let y = process_offline(SR, &p, &x, 128).unwrap();
+            let dl = last_second_db(&y) - in_db;
+            assert!(dl.abs() < 2.0, "{in_db} dBFS, auto {on}: {dl} dB");
+        }
+    }
+
+    #[test]
+    fn auto_level_does_not_raise_the_pause_after_speech() {
+        // quiet speech, then a long pause with faint room noise under the
+        // gate: the pause stays silent
+        let p = preset("Natural").unwrap();
+        let v = synth::vowel(SR, 110.0, &synth::MALE_A, 2.0, 1.0);
+        let k = db_to_lin(-45.0) / db_to_lin(analysis::active_level_db(SR, &v));
+        let mut x = scaled(&v, k);
+        x.extend(synth::white(SR, 3.0, 4).iter().map(|v| v * 2e-4));
+        let y = process_offline(SR, &p, &x, 128).unwrap();
+        assert!(analysis::rms(&y[y.len() - 48000..]) < 1e-4);
+    }
+
     #[test]
     fn loud_input_is_limited() {
         let p = preset("Bright").unwrap();
@@ -653,6 +769,8 @@ mod latency_tests {
     fn voiced_level_step_latency() {
         let mut p = preset("Natural").unwrap();
         p.gate_db = -80.0;
+        // onsets are found by an absolute threshold: keep the level fixed
+        p.auto_level = false;
         let v = synth::vowel(SR, 110.0, &synth::MALE_A, 0.35, 0.0);
         let mut x = vec![];
         for _ in 0..6 {

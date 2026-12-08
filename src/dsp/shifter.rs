@@ -242,6 +242,8 @@ pub struct Shifter {
     marks: VecDeque<Mark>,
     last_mark: Option<i64>,
     last_unvoiced_centre: Option<f64>,
+    /// Analysis centre of the last voiced grain emitted.
+    last_voiced_centre: f64,
     last_period: f32,
     last_ncc: f32,
     coast: u32,
@@ -274,6 +276,9 @@ pub struct Shifter {
     /// Furthest input read by a grain relative to the newest sample.
     #[cfg(test)]
     max_reach: f64,
+    /// Voiced grains that replayed an analysis cycle after voicing ended.
+    #[cfg(test)]
+    frozen: u32,
 }
 
 #[inline]
@@ -298,6 +303,7 @@ impl Shifter {
             marks: VecDeque::with_capacity(256),
             last_mark: None,
             last_unvoiced_centre: None,
+            last_voiced_centre: f64::MIN,
             last_period: 0.0,
             last_ncc: 0.0,
             coast: 0,
@@ -317,6 +323,8 @@ impl Shifter {
             level: 0.0,
             #[cfg(test)]
             max_reach: f64::MIN,
+            #[cfg(test)]
+            frozen: 0,
         }
     }
 
@@ -330,6 +338,7 @@ impl Shifter {
         self.marks.clear();
         self.last_mark = None;
         self.last_unvoiced_centre = None;
+        self.last_voiced_centre = f64::MIN;
         self.coast = 0;
         self.voiced = false;
         self.latency_samples = 0.0;
@@ -361,12 +370,19 @@ impl Shifter {
         };
         self.tracker.push(input);
         self.update_marks();
+
         let block_end = self.n_in as f64;
         if self.next_syn + (UNVOICED_HALF as f64) < self.n_out as f64 {
             self.next_syn = self.n_out as f64;
         }
         loop {
             let g = self.plan_grain();
+            // the first voiced grain of a word starts as soon as it is
+            // ready, not at the unvoiced grains' next slot (up to one
+            // unvoiced hop, 5 ms, later)
+            if g.voiced && self.out_period == 0.0 {
+                self.next_syn = self.next_syn.min(self.n_out as f64 + g.h_o as f64);
+            }
             if self.next_syn - g.h_o as f64 >= block_end {
                 break;
             }
@@ -537,6 +553,13 @@ impl Shifter {
                 break;
             }
             let (centre, centre2, mix) = self.pick_marks(ni, h_a, h_o);
+            // Voicing has ended: play the cycles still waiting once, but
+            // never one again. Repeating the last cycle turned breathy word
+            // ends into a steady buzz at the old level (robotic and
+            // "compressed"); the unvoiced grains follow the breath instead.
+            if !self.voiced && centre <= self.last_voiced_centre {
+                break;
+            }
             let period = m.period;
             // Output period: the analysis periods carry the input's
             // cycle-to-cycle jitter (and mark-placement noise); a short
@@ -665,6 +688,9 @@ impl Shifter {
                 g.centre.max(g.centre2) + g.h_a as f64 + (TAPS / 2) as f64
             };
             self.max_reach = self.max_reach.max(reach - (self.n_in - 1) as f64);
+            if g.voiced && !self.voiced && g.centre <= self.last_voiced_centre {
+                self.frozen += 1;
+            }
         }
         if warped {
             self.warp
@@ -715,6 +741,7 @@ impl Shifter {
             self.last_f0_in = g.f0_in;
             self.last_f0_out = g.f0_out;
             self.last_unvoiced_centre = None;
+            self.last_voiced_centre = g.centre;
             self.out_period = g.hop;
         } else {
             self.last_unvoiced_centre = Some(g.centre);
@@ -1094,6 +1121,21 @@ mod tests {
         }
         // low voices gain most (the plain YIN window is sized for 70 Hz)
         assert!(onset(95.0, true) <= onset(95.0, false) - 4.0);
+    }
+
+    #[test]
+    fn no_frozen_grains_after_voicing_ends() {
+        // a vowel that stops into breath: once marking has stopped, no
+        // analysis cycle may be played again (a repeated cycle is a
+        // steady buzz at the old level: robotic, "compressed" word ends)
+        let mut x = synth::vowel(SR, 110.0, &synth::MALE_A, 0.5, 0.0);
+        let level = analysis::rms(&x);
+        x.extend(synth::white(SR, 0.3, 3).iter().map(|v| v * level * 0.3));
+        for block in [64, 128, 1024] {
+            let mut s = shifter(7.0, 1.15);
+            run(&mut s, &x, block);
+            assert_eq!(s.frozen, 0, "block {block}");
+        }
     }
 
     #[test]

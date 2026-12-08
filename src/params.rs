@@ -38,6 +38,8 @@ pub struct Params {
     /// Noise gate threshold in dBFS, -80 = off.
     pub gate_db: f32,
     pub output_db: f32,
+    /// Raise a quiet voice to a normal call level (only ever up).
+    pub auto_level: bool,
     pub monitor: bool,
     pub monitor_db: f32,
     /// Last chosen preset name ("Custom" after manual edits).
@@ -80,6 +82,7 @@ pub fn preset(name: &str) -> Option<Params> {
         deess: 0.4,
         gate_db: -60.0,
         output_db: 0.0,
+        auto_level: true,
         monitor: false,
         monitor_db: -6.0,
         preset: "Natural".into(),
@@ -147,6 +150,7 @@ impl Params {
             enabled: self.enabled,
             gate_db: self.gate_db,
             output_db: self.output_db,
+            auto_level: self.auto_level,
             monitor: self.monitor,
             monitor_db: self.monitor_db,
             input_device: self.input_device.clone(),

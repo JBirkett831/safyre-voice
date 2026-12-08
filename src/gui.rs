@@ -890,6 +890,12 @@ impl App {
             ch |= slider(ui, width, "Output", &mut p.output_db, -12.0..=12.0, |v| {
                 format!("{v:+.1} dB")
             });
+            ch |= ui
+                .checkbox(
+                    &mut p.auto_level,
+                    "Auto level (quiet mics up to call volume)",
+                )
+                .changed();
             self.model_choice(ui, width);
         }
         if ch {
