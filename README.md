@@ -2,9 +2,11 @@
 
 Live male → feminine voice changer for Linux (PipeWire). It shows up as a
 microphone called **Safyre Voice** that Discord, OBS, browsers and any other
-app can pick. Pure DSP on the CPU (about 3 % of one core), no neural
-models, about 12 ms from microphone signal to virtual mic for voiced speech
-(plus the microphone's own buffering).
+app can pick. Two engines: **Natural**, pure DSP on the CPU (about 3 % of
+one core, about 12 ms from microphone signal to virtual mic for voiced
+speech), and an optional **Neural voice** (the LLVC model, one fixed female
+voice, about 28 ms; see below). Both figures exclude the microphone's own
+buffering.
 
 ## Use
 
@@ -41,8 +43,11 @@ safyre-voice --eval CORPUS [--preset P] [--room SNR,RT60[,LEVEL]] [--calibrate]
 safyre-voice --metrics A.wav...           HNR, jitter, shimmer, roughness, ticks
 safyre-voice --list-devices               PipeWire node names for --input / settings
 safyre-voice --headless [--input NODE] [--monitor] [--seconds S]
-safyre-voice --measure-latency            end-to-end test through the PipeWire graph
-safyre-voice --bench                      DSP real-time factor
+safyre-voice --measure-latency [--stimulus FILE.wav] [--set neural=true]
+                                          end-to-end test through the PipeWire graph
+                                          (the neural voice is timed on a speech file)
+safyre-voice --bench [--set neural=true]  DSP real-time factor (+ time per model chunk)
+safyre-voice --fetch-model [llvc|llvc_nc] download, verify and convert the neural model
 safyre-voice --synth OUT.wav              synthetic 110 Hz male vowels
 ```
 
@@ -73,12 +78,43 @@ pointing at this checkout's release binary (`--remove` undoes it).
 
 See `docs/design.md` for details and `docs/results.md` for measurements.
 
+## Neural voice
+
+The **Neural voice** switch (under the power circle; `--set neural=true`
+headless) replaces the pitch shifter with LLVC, a small streaming
+voice-conversion network that turns any speaker into **one fixed female
+voice** (the model's target speaker; it cannot be tuned to another voice).
+It works at 16 kHz, so the voice is wideband speech
+(nothing above 8 kHz), and it adds delay: about **28 ms** end to
+end at quantum 128 (Natural: about 12 ms), because the model works on
+13 ms chunks in its own thread. CPU: about 3.4 ms per 13 ms chunk on one
+big core (≈ 26 %).
+
+* **Download on first use**: the weights are not shipped. The window
+  offers "Download neural voice" (39 MB from Hugging Face); headless:
+  `safyre-voice --fetch-model [llvc|llvc_nc]`. The file is checked
+  against a pinned sha256 and converted to `~/.local/share/safyre-voice/models/`.
+  Nothing is downloaded without that click / command.
+* **Full / Light** (*More settings*): `llvc` (default) and `llvc_nc`, the
+  model's smaller variant without the causal convolution prenet.
+* While it is on, the **tone** sliders (breath, brightness, chest, de-ess,
+  gate, output) still work; the **voice** sliders (pitch, formants,
+  melody, low formants), the presets and *Tune to my voice* are greyed
+  out, their values kept for when you switch back.
+* The model thread asks for real-time priority (directly, else through
+  rtkit, which PipeWire uses too). With it, a 10-minute test with all
+  cores busy compiling had no glitches. Without it (no rtkit), heavy CPU
+  load makes the thread fall behind. The output then fades to silence
+  for that moment, never to your unconverted voice, and the window
+  counts these events.
+
 ## Testing
 
 ```sh
 cargo test                                   # DSP unit tests
 scripts/make-samples.sh /tmp/sv              # espeak-ng male speech + vowels
 scripts/live-test.sh IN.wav OUT.wav natural  # through PipeWire, no device changes
+scripts/neural-headless.sh IN.wav          # neural voice through PipeWire, status line
 scripts/fetch-corpus.sh DIR                  # CMU ARCTIC real speech (not in repo)
 target/release/safyre-voice --eval DIR       # converted male vs real female
 target/release/safyre-voice --measure-latency
@@ -87,3 +123,15 @@ target/release/safyre-voice --measure-latency
 ## Licence
 
 MIT
+
+## Credits
+
+* **LLVC** (Low-latency Low-resource Voice Conversion), © 2023 Koe AI,
+  MIT licence, https://github.com/KoeAI/LLVC (the original repository is
+  now offline). The network is re-implemented in Rust here.
+* **Model weights**: Hugging Face `KoeAI/llvc_models`, MIT licence. They
+  are downloaded by the user (`--fetch-model` or the window's button) and
+  are not redistributed with this program.
+* **CMU ARCTIC** speech databases, © 2003 Carnegie Mellon University,
+  used for tests and measurements only (fetched by
+  `scripts/fetch-corpus.sh`, not stored in this repository).

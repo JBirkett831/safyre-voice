@@ -551,3 +551,118 @@ shortening either (crossfade 0.25 / 0.35 T) costs HNR and jitter.
   owner's real settings file.
 * `--measure-latency` at quantum 256 was not re-run (no DSP change).
 
+
+## Neural mode (LLVC) (2026-12-07)
+
+The neural voice (`neural = true`, model `llvc`, see design.md "Neural
+voice path") measured on the same machine. Every run used a temporary
+`XDG_CONFIG_HOME`; default devices unchanged, no test nodes left.
+
+### Latency
+
+`safyre-voice --measure-latency --set neural=true --set quantum=Q
+--stimulus bdl_a0001.wav` (CMU ARCTIC male sentence; delay by
+cross-correlating the recording's envelope with the stimulus). Path delay
+`624 + quantum + MARGIN_MS·48 + 64` samples; the graph adds ~3.3 ms.
+
+| quantum | MARGIN_MS 4 (first build, one run) | **MARGIN_MS 8 (now, two runs)** | path delay now |
+|--:|--:|--:|--:|
+| 64  | 23.0 ms | 27.0 / 26.0 ms | 23.7 ms |
+| 128 (default) | 24.0 ms | **28.0 / 28.0 ms** | 25.0 ms |
+| 256 | 27.0 ms | 30.0 / 31.0 ms | 27.7 ms |
+
+Underruns, dropped samples and ring fill 0 in every run. For comparison
+Natural is ~12 ms (voiced). Add the microphone's own period for a real
+mic.
+
+### 10-minute runs and the margin
+
+Load: a loop of `cargo build --release -j J` of this repo into a
+temporary target dir (J = 8: all 8 cores busy, load average 8–9; J = 2:
+load average ~2.4), started 20 s before the engine. Engine:
+`scripts/neural-headless.sh` (virtual source looping 9 bdl sentences,
+headless neural engine, recorder on the virtual mic), quantum 128,
+`SV_SECONDS=600` or 120. "late" = starvation events (output faded to
+silence for a moment).
+
+| worker priority | MARGIN_MS | load | length | late | chunk max | xruns / drops |
+|---|--:|---|--:|--:|--:|--:|
+| normal (SCHED_FIFO refused) | 4 | -j8 | 10 min | **8118** | 24.8 ms | 0 / 0 |
+| normal | 8 / 14 / 20 / 26 | -j8 | 2 min each | 109 / 38 / 8 / 9 | 19–25 ms | 0 / 0 |
+| normal | 4 | -j2 | 10 min | 338 | 16.4 ms | 0 / 0 |
+| SCHED_RR 10 via rtkit | 4 / 6 / 8 | -j8 | 2 min each | 0 / 0 / 0 | 6.4 / 4.9 / 5.0 ms | 0 / 0 |
+| SCHED_RR 10 via rtkit | 6 | -j8 | 10 min | 1 | 8.7 ms | 0 / 0 |
+| SCHED_RR 10 via rtkit | 6 | -j2 | 10 min | 0 | 9.9 ms | 0 / 0 |
+| **SCHED_RR 10 via rtkit** | **8** | **-j8** | **10 min** | **0** | 6.3 ms | 0 / 0 |
+| **SCHED_RR 10 via rtkit** | **8** | **-j2** | **10 min** | **0** | 9.5 ms | 0 / 0 |
+
+At normal priority the model's 3.3 ms chunk stretched to 16–25 ms
+under load, even with 6 of 8 cores free (-j2): a lot of starvation, and
+no margin fixed it (26 ms still glitched). The worker asked for
+SCHED_FIFO directly, which Fedora refuses without an rtprio limit. It now
+falls back to rtkit (the same service PipeWire uses). With SCHED_RR 10 the worst chunk stays
+under ~6.5 ms in 2-minute runs with all cores busy, but over 10 minutes
+single chunks reached 8.7–9.9 ms. The budget for a chunk is the margin
+plus about one quantum (2.67 ms). Margin decision: **MARGIN_MS = 8**
+(was 4). At 6 the -j8 run still had one starvation event. At 8 both
+10-minute runs had none, for +4 ms over the first build: 28 ms end to
+end at quantum 128, within the ≈ 30 ms target (owner decision:
+glitch-free beats latency).
+Where rtkit is missing or refuses, the worker runs at normal priority as
+before. Lateness under load is then likely, and the window shows the
+count.
+
+### CPU
+
+`--bench --set neural=true`: 4615 chunks (60 s of input), `llvc` mean
+3.34 ms, max 3.50 ms per 13 ms chunk (≈ 26 % of one big core); `llvc_nc`
+(Light) mean 3.33 ms, max 5.91 ms, i.e. not faster. DSP RTF unchanged
+(0.029).
+
+### Real speech (CMU ARCTIC), Neural vs Natural
+
+`safyre-voice --eval DIR [--set neural=true]`, same corpus and metrics as
+the rounds above.
+
+| | F0 Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | SHR dB | doubling % | female % F0+MFCC frames / utts | female % MFCC frames / utts | flux dB | ticks/s | new ticks/s | >12 kHz dB |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| real male | 115 | 4.0 | 91.3 | 378 | 1825 | 2906 | -8.8 | 12.4 | 2.03 | 8.3 | -12.4 | 3.0 | 14 / 0 | 28 / 10 | 2.25 | 1.71 | – | -76 |
+| real female | 185 | 2.5 | 5.0 | 554 | 2005 | 3168 | -10.0 | 18.2 | 1.42 | 5.0 | -31.1 | 0.6 | 90 / 100 | 81 / 100 | 2.37 | 0.93 | – | -75 |
+| Natural | 190 | 3.1 | 4.6 | 536 | 2104 | 3262 | -7.0 | 13.6 | 1.56 | 6.2 | -26.3 | 1.2 | 87 / 100 | 76 / 99 | 2.34 | 0.66 | 0.16 | -59 |
+| **Neural** | 225 | 5.7 | 17.4 | 512 | 2687 | 3803 | -10.8 | 13.8 | 2.89 | 6.9 | -24.8 | 1.6 | 86 / 100 | 71 / 97 | 2.25 | 0.63 | 0.26 | -60 |
+
+Per speaker, female % of frames (F0+MFCC / MFCC) and F0 median:
+
+| | awb | bdl | jmk | ksp | rms |
+|---|--|--|--|--|--|
+| Natural | 89 / 79, 196 Hz | 89 / 82, 191 | 91 / 81, 190 | 87 / 67, 191 | 81 / 69, 183 |
+| Neural | 89 / 74, 240 Hz | 83 / 70, 231 | 84 / 72, 209 | 92 / 76, 245 | 78 / 64, 175 |
+
+* The classifier rates the neural voice about as female as Natural on
+  F0+MFCC (86 vs 87 % of frames, 100 % of utterances). On timbre alone
+  (MFCC) it is lower (71 vs 76 %, 97 vs 99 % of utterances).
+* Pitch is the model's: higher and wider than Natural (225 Hz median,
+  IQR 5.7 st vs 3.1). It depends on the speaker: rms stays at 175 Hz,
+  which accounts for most of the 17 % of frames below 140 Hz.
+* F2/F3 read 2687/3803 Hz, far above the real females (2005/3168) and
+  Natural. The model's target voice has high upper formants (LPC on
+  16 kHz-band audio).
+* Jitter 2.89 % is worse than the male input (2.03 %), shimmer 6.9 %.
+  HNR is the same as Natural (13.8 dB).
+* Shifter-oriented lines: onset 24.0 ms (Natural 21.3), "never shifted
+  within 40 frames" 10.9 % (1.7 %), dropouts 4.80 % (0.08 %), pauses
+  out/in 0.2 dB (3.3 dB). These compare the output against the input
+  frame by frame. The model changes level and timing around
+  onsets and in quiet passages, so these are indicative only.
+* Bandwidth: nothing above 8 kHz (16 kHz model), and the corpus has no
+  energy above ~8 kHz either, so the eval cannot show that loss.
+
+### Not done / not verified
+
+* A real microphone and a person listening: untested (as for Natural).
+* The GUI with a browser playing video: replaced by the compile-loop
+  loads above (no display access); the GUI's own CPU use is not in them.
+* A model swap (Full ↔ Light) while real-time: the drop to SCHED_OTHER
+  around loads was tested on a plain thread (unit test) and by hand
+  (rtkit RR → OTHER with reset-on-fork kept); the swap itself was not
+  exercised live under RT.

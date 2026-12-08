@@ -1,7 +1,8 @@
 # Safyre Voice — design
 
-Live male → feminine voice changer for Linux/PipeWire. Pure DSP (no neural
-models), mono 48 kHz, small quantum, CPU-only with large headroom.
+Live male → feminine voice changer for Linux/PipeWire. Mono 48 kHz, small
+quantum, CPU only. Default engine: pure DSP (below). Optional neural voice:
+the LLVC model in a worker thread (see "Neural voice path").
 
 ## Signal chain
 
@@ -113,6 +114,74 @@ long hold keep soft word endings and reverb tails.
 * De-esser: 5 kHz+ band envelope vs. broadband; excess is subtracted.
 * Limiter: 0.5 ms attack peak compressor + tanh soft clip at −1 dBFS
   (no lookahead ⇒ no added latency).
+
+## Neural voice path
+
+With `neural = true` the shifter's output is replaced by LLVC (Koe AI,
+MIT; re-implemented in Rust in `src/neural/llvc.rs`, verified against the
+PyTorch model, weights downloaded by the user). The input stage (high-pass,
+gate) and the whole tone/output stage stay:
+
+```
+mic ─► HP 70 Hz ─► gate ─► ↓3 (48→16 kHz) ─► ring ─► [worker: LLVC] ─► ring
+                                                                       │
+virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ breath ◄─ shelves ◄─ post HP ◄─ ↑3
+                              ▲
+                     dry = gated input (as today)
+```
+
+* **Resampling** (`neural/resample.rs`): one 65-tap Kaiser-windowed sinc
+  (β 6, cut-off 8.5 kHz) used polyphase for 3:1 down and 1:3 up; linear
+  phase, 32 + 32 = 64 samples (1.33 ms) combined group delay.
+* **Chunks**: the model runs on 208-sample (13 frames × 16 = 13 ms)
+  chunks at 16 kHz, keeping its streaming state between them.
+* **Worker** (`neural/worker.rs`): one thread owned by the engine,
+  started and stopped from the control thread. The audio callback pushes
+  complete input chunks into an SPSC ring and `unpark`s the worker
+  (wait-free); the worker converts and pushes the result into a second
+  ring; idle, it sleeps. Model loads and Full/Light swaps arrive over a
+  channel and are applied between chunks.
+* **Priority**: after its first successful model load (so never in
+  Natural-only use) the worker asks for SCHED_FIFO 10 directly. That needs
+  an rtprio limit and Fedora refuses it by default, so it then asks rtkit
+  (`busctl call --system … MakeThreadRealtimeWithPID ttu pid tid 10`,
+  2 s timeout; SCHED_RR with reset-on-fork). First it sets RLIMIT_RTTIME
+  (soft = hard = 200 ms, or lower if the hard limit already is), which
+  rtkit requires. An RT thread that runs that long without blocking gets
+  SIGXCPU, and a model load or Full/Light swap can take longer. So the
+  worker drops itself to SCHED_OTHER before applying load commands
+  (lowering needs no privilege; the reset-on-fork flag is kept, since it
+  cannot be cleared) and asks again afterwards. If both are refused or
+  rtkit is missing, it logs one line and sets a utilisation clamp of 1024
+  instead. That keeps it on a big core at full clock (without it a chunk
+  took 6–9 ms on an M2 efficiency core instead of ~3.4 ms), but under CPU
+  load a normal-priority worker starves often (docs/results.md). After
+  Neural is switched off, the loaded worker stays real-time, asleep.
+* **Fixed schedule** (`neural/path.rs`): output chunk *s* is played
+  `624 + margin` samples (48 kHz) after input chunk *s* started: 624 =
+  the chunk itself, `margin = quantum + MARGIN_MS` gives the worker the
+  rest of the callback's quantum plus MARGIN_MS of compute and wake-up
+  time. End-to-end delay of the path is therefore constant:
+  `624 + margin + 64` samples (at quantum 128 and MARGIN_MS 8:
+  1200 samples = 25.0 ms), the same for the inline offline model (`--process`) and the
+  worker.
+* **Starvation**: if a chunk is not ready when it is due, the output
+  decays from its last value to 0 over 2 ms (never to the dry, unconverted
+  voice) and `neural_late` counts the event once; the late chunk is
+  dropped when it arrives and the worker resets the model across the gap.
+  The schedule never shifts, so recovery is just the next on-time chunk,
+  faded in over 2 ms. The window shows the count like dropped samples.
+* **Switching**: on → the shifter keeps playing until the neural path is
+  primed, then a ~20 ms crossfade; off → crossfade back. Voice sliders and
+  presets are disabled (values kept); `Meters.latency` reports the neural
+  path's delay; pitch readouts are hidden.
+* Measured (docs/results.md, "Neural mode (LLVC)"): 28 ms end to end at
+  quantum 128 (26–27 ms at 64, 30–31 ms at 256), i.e. the path delay +
+  ~3 ms of graph buffering. 3.34 ms mean / 3.50 ms max per chunk idle.
+  With rtkit priority there were zero starvation events in 10 minutes
+  with all 8 cores busy compiling. At normal priority the same load
+  starved thousands of times, whatever the margin. MARGIN_MS = 8 is the
+  smallest value that was zero-late in both 10-minute load runs.
 
 ## Audio I/O (PipeWire)
 No libpipewire headers/clang on the target machine, so the engine talks to

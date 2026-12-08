@@ -29,8 +29,10 @@ use super::resample::{Down3, RESAMPLE_DELAY_48, Up3};
 use super::worker::{Chunk, Model, NeuralState, RING_CHUNKS, WorkerEnds, WorkerShared};
 
 /// Worker compute + wakeup slack, the part of the margin that does not
-/// depend on the audio quantum.
-pub const MARGIN_MS: f32 = 4.0;
+/// depend on the audio quantum. 8 ms: the smallest value with no late
+/// chunk in 10-minute runs under a full compile load with the worker
+/// real-time via rtkit (6 ms had one; docs/results.md "Neural mode").
+pub const MARGIN_MS: f32 = 8.0;
 /// Starvation fade-out / fade-in length (2 ms at 48 kHz).
 const FADE: u32 = 96;
 
@@ -402,8 +404,9 @@ mod tests {
         let p = NeuralPath::with_model(Model::Identity, M);
         assert_eq!(p.latency_samples(), (prime() + RESAMPLE_DELAY_48) as f32);
         assert_eq!(p.latency_samples(), 624.0 + 320.0 + 64.0);
-        assert_eq!(margin_for_quantum(128), M);
-        assert_eq!(margin_for_quantum(1024), 1024 + 192);
+        // MARGIN_MS 8 = 384 samples on top of one quantum
+        assert_eq!(margin_for_quantum(128), 128 + 384);
+        assert_eq!(margin_for_quantum(1024), 1024 + 384);
     }
 
     /// Exact delay for margins that are not multiples of 3 too.
