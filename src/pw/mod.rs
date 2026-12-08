@@ -793,6 +793,13 @@ impl Engine {
         (sh.state(), sh.late.load(Relaxed), sh.rt.load(Relaxed), err)
     }
 
+    /// Audio quantum the neural output margin is sized for: the requested
+    /// one, or the larger one the graph actually runs (the path re-primes
+    /// with a bigger margin when it sees such blocks).
+    pub fn neural_quantum(&self) -> u32 {
+        self.worker.shared().margin_quantum.load(Relaxed)
+    }
+
     /// Worst LLVC chunk compute time so far, µs.
     pub fn neural_chunk_us_max(&self) -> u32 {
         self.worker.shared().chunk_us_max.load(Relaxed)

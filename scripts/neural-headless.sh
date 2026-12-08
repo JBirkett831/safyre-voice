@@ -3,7 +3,7 @@
 # settings: a temporary virtual source (pw-cat, priority 0) loops IN.wav
 # (or the synthetic male vowels with --synth), the engine runs headless with
 # neural=true on it for 20 s, then the last neural status line is printed
-# (state, late, rt, chunk compute, latency, xruns, drops).
+# (state, late, rt, chunk compute, margin quantum, latency, xruns, drops).
 # Settings go to a temporary XDG_CONFIG_HOME; the model is read from the
 # usual models dir. All test nodes vanish with the processes started here.
 # SV_OUT=FILE keeps the virtual-mic recording; SV_ALL=1 prints every

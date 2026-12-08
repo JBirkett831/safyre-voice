@@ -171,7 +171,12 @@ virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ b
   time. End-to-end delay of the path is therefore constant:
   `624 + margin + 64` samples (at quantum 128 and MARGIN_MS 8:
   1200 samples = 25.0 ms), the same for the inline offline model (`--process`) and the
-  worker.
+  worker. If the graph runs a bigger quantum than requested
+  (`clock.min-quantum`, `force-quantum`, another driver), a block larger
+  than the margin's quantum would starve every chunk; instead the path
+  sizes the margin for that block and re-primes (the shifter covers
+  meanwhile). The headless status line (`margin q`) and the window show
+  the quantum in use.
 * **Starvation**: if a chunk is not ready when it is due, the output
   decays from its last value to 0 over 2 ms (never to the dry, unconverted
   voice) and `neural_late` counts the event once; the late chunk is

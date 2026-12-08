@@ -284,9 +284,10 @@ fn headless(args: &[String]) -> Result<(), String> {
             next_neural += std::time::Duration::from_secs(5);
             let (state, late, rt, nerr) = engine.neural_status();
             println!(
-                "neural {state:?} | late {late} | rt {} | chunk max {} us | latency ~{:.1} ms | xruns {} drops {}{}",
+                "neural {state:?} | late {late} | rt {} | chunk max {} us | margin q {} | latency ~{:.1} ms | xruns {} drops {}{}",
                 if rt { "yes" } else { "no" },
                 engine.neural_chunk_us_max(),
+                engine.neural_quantum(),
                 s.latency_ms(),
                 s.underruns.load(Relaxed),
                 s.dropped.load(Relaxed),

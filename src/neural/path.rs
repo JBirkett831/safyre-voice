@@ -16,6 +16,12 @@
 //! simply waiting for the next on-time chunk; only `stop()` primes from
 //! scratch. Never the dry input.
 //!
+//! The margin covers one audio quantum. If a block arrives that is larger
+//! than the quantum the margin was sized for (the graph runs a bigger
+//! quantum than requested), the margin grows to fit it and the path
+//! re-primes (the caller's previous source covers meanwhile); the new
+//! quantum is published in `WorkerShared::margin_quantum`.
+//!
 //! The audio-thread methods (`process`, `stop`, `ready`, `latency_samples`)
 //! are wait-free and allocation-free: ring push/pop, atomics and
 //! `Thread::unpark` only.
@@ -40,8 +46,11 @@ const FADE: u32 = 96;
 /// completes a chunk and consumes output within one call, so the worker only
 /// gets whole quanta; add one quantum to the compute slack.
 pub fn margin_for_quantum(quantum: usize) -> usize {
-    quantum + (MARGIN_MS * 48.0).round() as usize
+    quantum + SLACK
 }
+
+/// [`MARGIN_MS`] in 48 kHz samples.
+const SLACK: usize = (MARGIN_MS * 48.0) as usize;
 
 enum Backend {
     /// Runs the model synchronously; `out` feeds our own `rx`.
@@ -63,6 +72,8 @@ pub struct NeuralPath {
     up: Up3,
     /// 48 kHz samples before the first output sample (chunk + margin).
     prime: u64,
+    /// Largest block the margin covers (margin − compute slack).
+    quantum: usize,
     /// Bumped by `stop`; high half of every chunk key.
     epoch: u32,
     // Input side.
@@ -118,6 +129,7 @@ impl NeuralPath {
             down: Down3::new(),
             up: Up3::new(),
             prime: (3 * CHUNK + margin) as u64,
+            quantum: margin.saturating_sub(SLACK),
             epoch: 0,
             inbuf: [0.0; CHUNK],
             in_len: 0,
@@ -132,6 +144,9 @@ impl NeuralPath {
             fade_in: FADE,
             last: 0.0,
         };
+        p.shared
+            .margin_quantum
+            .store(p.quantum as u32, Ordering::Relaxed);
         p.restart();
         p
     }
@@ -150,6 +165,16 @@ impl NeuralPath {
     /// their previous source for any block that returned false.
     pub fn process(&mut self, x48: &[f32], y48: &mut [f32]) -> bool {
         debug_assert_eq!(x48.len(), y48.len());
+        if x48.len() > self.quantum {
+            // A bigger quantum than the margin covers would starve every
+            // chunk: grow the margin and prime again (field writes only).
+            self.quantum = x48.len();
+            self.prime = (3 * CHUNK + margin_for_quantum(self.quantum)) as u64;
+            self.shared
+                .margin_quantum
+                .store(self.quantum as u32, Ordering::Relaxed);
+            self.stop();
+        }
         let full = self.pos >= self.prime;
         for (&x, y) in x48.iter().zip(y48.iter_mut()) {
             self.feed(x);
@@ -310,8 +335,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const BLOCK: usize = 128;
-    /// Margin used by the tests (quantum 128).
-    const M: usize = 128 + 192;
+    /// Margin used by the tests (`margin_for_quantum(BLOCK)`).
+    const M: usize = BLOCK + 384;
 
     fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         let t = Instant::now();
@@ -403,22 +428,63 @@ mod tests {
     fn latency_value() {
         let p = NeuralPath::with_model(Model::Identity, M);
         assert_eq!(p.latency_samples(), (prime() + RESAMPLE_DELAY_48) as f32);
-        assert_eq!(p.latency_samples(), 624.0 + 320.0 + 64.0);
+        assert_eq!(p.latency_samples(), 624.0 + 512.0 + 64.0);
+        assert_eq!(M, margin_for_quantum(BLOCK));
         // MARGIN_MS 8 = 384 samples on top of one quantum
         assert_eq!(margin_for_quantum(128), 128 + 384);
         assert_eq!(margin_for_quantum(1024), 1024 + 384);
     }
 
-    /// Exact delay for margins that are not multiples of 3 too.
+    /// Exact delay for margins that are not multiples of 3 too (all cover
+    /// BLOCK, so none re-primes).
     #[test]
     fn identity_delay_equals_latency_any_margin() {
-        for m in [0, 100, 191, 1216] {
+        for m in [M, M + 101, M + 192, 1216] {
             let mut p = NeuralPath::with_model(Model::Identity, m);
             assert_eq!(p.latency_samples(), (624 + m + RESAMPLE_DELAY_48) as f32);
             let x = sine(1000.0, 24_000);
             let (y, _) = run(&mut p, &x, |_| {});
             assert_delay(&x, &y, p.latency_samples() as usize);
         }
+    }
+
+    /// Blocks bigger than the quantum the margin was sized for: the path
+    /// grows its margin, re-primes, then runs on time at the new margin.
+    #[test]
+    fn larger_quantum_grows_margin_and_reprimes() {
+        const BIG: usize = 1024;
+        let x = sine(1000.0, 48_000);
+        let check = |p: &mut NeuralPath, sh: &WorkerShared, worker: bool| {
+            assert_eq!(sh.margin_quantum.load(Ordering::Relaxed), BLOCK as u32);
+            let mut y = vec![0.0; x.len()];
+            let mut flags = Vec::new();
+            for (xb, yb) in x.chunks(BIG).zip(y.chunks_mut(BIG)) {
+                flags.push(p.process(xb, yb));
+                if worker {
+                    catch_up(p, sh);
+                }
+            }
+            let lat = (3 * CHUNK + margin_for_quantum(BIG) + RESAMPLE_DELAY_48) as f32;
+            assert_eq!(p.latency_samples(), lat);
+            assert_eq!(sh.margin_quantum.load(Ordering::Relaxed), BIG as u32);
+            // primed from scratch at the first big block
+            let first = flags.iter().position(|&f| f).expect("never primed");
+            assert_eq!(first, (3 * CHUNK + margin_for_quantum(BIG)).div_ceil(BIG));
+            assert!(flags[first..].iter().all(|&f| f));
+            assert_delay(&x, &y, lat as usize);
+            assert_eq!(sh.late.load(Ordering::Relaxed), 0);
+        };
+        let mut p = NeuralPath::with_model(Model::Identity, M);
+        let sh = p.shared.clone();
+        check(&mut p, &sh, false);
+        // worker: at the old margin every chunk would be due before the
+        // worker could see it
+        let (_w, mut q, sh) = ident_worker();
+        check(&mut q, &sh, true);
+        // smaller blocks again: the margin stays
+        let mut y = vec![0.0; BLOCK];
+        q.process(&x[..BLOCK], &mut y);
+        assert_eq!(sh.margin_quantum.load(Ordering::Relaxed), BIG as u32);
     }
 
     #[test]

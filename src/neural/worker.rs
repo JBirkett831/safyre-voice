@@ -60,6 +60,9 @@ pub struct WorkerShared {
     /// A load is pending or the worker is catching up after one; starvation
     /// then is not counted as `late`.
     pub(crate) loading: AtomicBool,
+    /// Audio quantum (48 kHz frames) the output margin is sized for; grows
+    /// when the graph runs larger blocks than asked for.
+    pub margin_quantum: AtomicU32,
     /// Id of the latest load command; only changed with `error` locked.
     req: AtomicU64,
     /// Test hook: model resets done by the worker.
@@ -84,6 +87,7 @@ impl WorkerShared {
             need: AtomicU64::new(0),
             has_model: AtomicBool::new(false),
             loading: AtomicBool::new(false),
+            margin_quantum: AtomicU32::new(0),
             req: AtomicU64::new(0),
             #[cfg(test)]
             resets: AtomicU64::new(0),

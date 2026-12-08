@@ -957,6 +957,17 @@ impl App {
                 .small()
                 .color(DIM),
             );
+            let nq = e.neural_quantum();
+            if self.params.neural && nq > e.quantum() {
+                ui.label(
+                    RichText::new(format!(
+                        "Neural voice: the audio system runs {nq} frames (asked {}), more delay",
+                        e.quantum()
+                    ))
+                    .small()
+                    .color(DIM),
+                );
+            }
             let (_, late, _, _) = e.neural_status();
             if late > 0 {
                 ui.label(
