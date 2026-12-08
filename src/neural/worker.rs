@@ -338,23 +338,30 @@ const RT_PRIO: u32 = 10;
 /// [`release_rt`] around model loads.
 const RTTIME_US: u64 = 200_000;
 /// Longest wait for `busctl`.
+#[cfg(not(test))]
 const RTKIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const SCHED_OTHER: std::ffi::c_int = 0;
 const SCHED_RR: std::ffi::c_int = 2;
 const SCHED_RESET_ON_FORK: std::ffi::c_int = 0x4000_0000;
+#[cfg(not(test))]
 const RLIMIT_RTTIME: std::ffi::c_int = 15;
 
+#[cfg(not(test))]
 #[repr(C)]
 struct Rlimit {
     cur: u64,
     max: u64,
 }
 
+#[cfg(not(test))]
 unsafe extern "C" {
     fn gettid() -> std::ffi::c_int;
     fn getrlimit(resource: std::ffi::c_int, r: *mut Rlimit) -> std::ffi::c_int;
     fn setrlimit(resource: std::ffi::c_int, r: *const Rlimit) -> std::ffi::c_int;
+}
+
+unsafe extern "C" {
     fn sched_getscheduler(pid: std::ffi::c_int) -> std::ffi::c_int;
     fn sched_setscheduler(
         pid: std::ffi::c_int,
