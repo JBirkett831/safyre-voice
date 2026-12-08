@@ -9,6 +9,7 @@
 use super::ffi::*;
 use super::{Engine, create_stream, quote_value};
 use crate::SR;
+use crate::neural::worker::NeuralState;
 use crate::params::Params;
 use crate::synth;
 use std::ffi::{CString, c_void};
@@ -227,6 +228,20 @@ pub fn envelope_lag(a: &[f32], b: &[f32], sr: f32, max_ms: f32) -> f32 {
     best.1 as f32 * w as f32 * 1000.0 / sr
 }
 
+/// Why `--measure-latency --set neural=true` reports no number.
+fn neural_not_heard(state: NeuralState, err: &str, model: &str) -> String {
+    let why = match state {
+        NeuralState::Missing | NeuralState::Error => format!(
+            "the neural model '{model}' is not loaded ({}); download it with \
+             `safyre-voice --fetch-model {model}`",
+            if err.is_empty() { "not found" } else { err }
+        ),
+        NeuralState::Loading => "the neural model was still loading".into(),
+        NeuralState::Ready => "the neural output was not heard for the whole stimulus".into(),
+    };
+    format!("no neural latency measured: {why}")
+}
+
 /// Run the measurement and print a report. Uses `p` for the voice settings.
 pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
     let stim = if p.neural {
@@ -318,6 +333,9 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
         Ok::<_, String>(es)
     })();
     unsafe { (lib.pw_thread_loop_unlock)(tl) };
+    // set while measuring speech: neural output was not heard at some point
+    let mut neural_off = false;
+    let mut neural_state = None;
     let result = streams.and_then(|_| {
         // let the session manager register the test source first, otherwise
         // the engine's capture falls back to the default microphone
@@ -368,7 +386,16 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(50));
             kind.store(3, Relaxed);
             let secs = stim.as_ref().unwrap().len() as f32 / SR + 2.5;
-            std::thread::sleep(Duration::from_secs_f32(secs));
+            // the number is only the neural path's if it was what was
+            // heard for the whole stimulus
+            let until = Instant::now() + Duration::from_secs_f32(secs);
+            while Instant::now() < until {
+                if !engine.shared.neural.load(Relaxed) {
+                    neural_off = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            neural_state = Some(engine.neural_status());
             rec_on.store(false, Relaxed);
             std::thread::sleep(Duration::from_millis(100));
             println!(
@@ -453,6 +480,11 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
     }
     result?;
     if let Some(stim) = stim {
+        if neural_off {
+            let (state, _, _, err) =
+                neural_state.unwrap_or((NeuralState::Missing, 0, false, String::new()));
+            return Err(neural_not_heard(state, &err, &p.neural_model));
+        }
         let t_stim = f64::from_bits(stim_t.load(Relaxed));
         let t_rec = f64::from_bits(rec_t0.load(Relaxed));
         if t_stim == 0.0 || recorder.rec.is_empty() {
@@ -500,6 +532,21 @@ mod tests {
         let x = sentence();
         let lag = envelope_lag(&delayed(&x, 28.0), &x, SR, 100.0);
         assert!((lag - 28.0).abs() <= 1.0, "lag {lag}");
+    }
+
+    #[test]
+    fn neural_not_heard_points_to_fetch() {
+        let e = neural_not_heard(NeuralState::Missing, "", "llvc");
+        assert!(
+            e.contains("not loaded") && e.contains("--fetch-model llvc"),
+            "{e}"
+        );
+        let e = neural_not_heard(NeuralState::Error, "bad file", "llvc_nc");
+        assert!(
+            e.contains("bad file") && e.contains("--fetch-model llvc_nc"),
+            "{e}"
+        );
+        assert!(neural_not_heard(NeuralState::Ready, "", "llvc").contains("not heard"));
     }
 
     #[test]
