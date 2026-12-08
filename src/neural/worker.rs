@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::llvc::{CHUNK, Llvc};
 use super::model_path;
@@ -21,7 +21,7 @@ use super::model_path;
 pub(crate) const RING_CHUNKS: usize = 16;
 /// Re-check interval of the test stall hook.
 #[cfg(test)]
-const PARK: std::time::Duration = std::time::Duration::from_millis(2);
+const PARK: Duration = Duration::from_millis(2);
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,10 +333,72 @@ fn boost_clock() -> bool {
 /// Real-time priority asked for (direct and through rtkit).
 const RT_PRIO: u32 = 10;
 /// rtkit only serves processes whose RLIMIT_RTTIME is at most its
-/// `RTTimeUSecMax` (200 ms by default). An RT thread that runs this long
-/// without blocking gets SIGXCPU (which ends the program), hence
-/// [`release_rt`] around model loads.
+/// `RTTimeUSecMax` (200 ms by default). We set soft = hard, so an RT thread
+/// that runs this long without blocking gets SIGKILL: the whole program
+/// (and the virtual mic) vanishes. Hence [`release_rt`] around model loads
+/// and [`YieldCheck`], which makes the worker block at least every
+/// ~[`YIELD_CHECK`]·2 even when it is behind and never runs dry.
 const RTTIME_US: u64 = 200_000;
+/// How often the worker checks that it has blocked since the last check
+/// (well under [`RTTIME_US`]: worst case ≈ 2 × this + one chunk).
+const YIELD_CHECK: Duration = Duration::from_millis(50);
+/// A real sleep (resets the kernel's RT runtime count; a `park()` with a
+/// pending token returns without blocking).
+const YIELD_SLEEP: Duration = Duration::from_millis(1);
+
+/// Decides when a worker that never ran dry must sleep: every
+/// [`YIELD_CHECK`], if the thread made no voluntary context switch (= never
+/// blocked) since the previous check.
+struct YieldCheck {
+    at: Instant,
+    switches: u64,
+}
+
+impl YieldCheck {
+    fn new(now: Instant, switches: u64) -> Self {
+        YieldCheck { at: now, switches }
+    }
+
+    /// Due for a check (cheap: no syscall).
+    fn due(&self, now: Instant) -> bool {
+        now.duration_since(self.at) >= YIELD_CHECK
+    }
+
+    /// The check: true if the thread has not blocked since the last one
+    /// (`switches` = voluntary context switches now). The caller sleeps
+    /// and then calls [`YieldCheck::reset`].
+    fn must_yield(&self, switches: u64) -> bool {
+        switches == self.switches
+    }
+
+    fn reset(&mut self, now: Instant, switches: u64) {
+        *self = Self::new(now, switches);
+    }
+}
+
+#[repr(C)]
+struct Rusage {
+    /// ru_utime, ru_stime (2 × timeval), then 14 longs; ru_nvcsw is the
+    /// 13th of those.
+    f: [i64; 18],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: std::ffi::c_int, usage: *mut Rusage) -> std::ffi::c_int;
+}
+
+/// Voluntary context switches (= times blocked) of the calling thread.
+/// On failure returns 0 every time, so [`YieldCheck`] always sleeps.
+fn voluntary_switches() -> u64 {
+    const RUSAGE_THREAD: std::ffi::c_int = 1;
+    let mut r = Rusage { f: [0; 18] };
+    // SAFETY: getrusage with a valid pointer to a buffer the size of
+    // `struct rusage` on 64-bit Linux (144 bytes).
+    if unsafe { getrusage(RUSAGE_THREAD, &mut r) } != 0 {
+        return 0;
+    }
+    r.f[16] as u64
+}
 /// Longest wait for `busctl`.
 #[cfg(not(test))]
 const RTKIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -551,7 +613,19 @@ fn run(
     // Key of the last chunk the model processed; any gap resets it.
     let mut prev: Option<u64> = None;
     let mut done = 0u64;
+    let mut yc = YieldCheck::new(Instant::now(), voluntary_switches());
     loop {
+        // A worker that is behind never runs dry and never parks; with
+        // RLIMIT_RTTIME (rtkit) that ends in SIGKILL. Sleep briefly if it
+        // has not blocked since the last check; the chunks it misses
+        // meanwhile show up as `late`.
+        let now = Instant::now();
+        if yc.due(now) {
+            if yc.must_yield(voluntary_switches()) {
+                thread::sleep(YIELD_SLEEP);
+            }
+            yc.reset(Instant::now(), voluntary_switches());
+        }
         // Test hook: hold everything (commands too).
         #[cfg(test)]
         if shared.stall.load(Ordering::Acquire) {
@@ -559,7 +633,7 @@ fn run(
             continue;
         }
         // Commands are applied between chunks. A load can take far longer
-        // than the RT CPU budget (SIGXCPU), so it runs at normal priority
+        // than the RT CPU budget (RLIMIT_RTTIME: SIGKILL), so it runs at normal priority
         // and real-time priority is asked for again afterwards.
         let mut applied = false;
         loop {
@@ -629,6 +703,31 @@ mod tests {
         assert_eq!(rttime_limit(u64::MAX), RTTIME_US);
         assert_eq!(rttime_limit(RTTIME_US + 1), RTTIME_US);
         assert_eq!(rttime_limit(50_000), 50_000);
+    }
+
+    #[test]
+    fn yield_check_sleeps_only_without_a_block() {
+        let t0 = Instant::now();
+        let mut y = YieldCheck::new(t0, 7);
+        assert!(!y.due(t0 + YIELD_CHECK / 2));
+        let t1 = t0 + YIELD_CHECK;
+        assert!(y.due(t1));
+        // blocked since the last check: no sleep needed
+        assert!(!y.must_yield(8));
+        // never blocked (always busy): must sleep
+        assert!(y.must_yield(7));
+        y.reset(t1, 9);
+        assert!(!y.due(t1 + YIELD_CHECK / 2));
+        assert!(y.must_yield(9));
+        // worst case without a block stays far below the RT time limit
+        assert!(2 * YIELD_CHECK.as_micros() + 20_000 < RTTIME_US as u128);
+    }
+
+    #[test]
+    fn voluntary_switches_count_sleeps() {
+        let a = voluntary_switches();
+        thread::sleep(YIELD_SLEEP);
+        assert!(voluntary_switches() > a);
     }
 
     #[test]

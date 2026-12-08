@@ -147,11 +147,18 @@ virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ b
   (`busctl call --system … MakeThreadRealtimeWithPID ttu pid tid 10`,
   2 s timeout; SCHED_RR with reset-on-fork). First it sets RLIMIT_RTTIME
   (soft = hard = 200 ms, or lower if the hard limit already is), which
-  rtkit requires. An RT thread that runs that long without blocking gets
-  SIGXCPU, and a model load or Full/Light swap can take longer. So the
-  worker drops itself to SCHED_OTHER before applying load commands
-  (lowering needs no privilege; the reset-on-fork flag is kept, since it
-  cannot be cleared) and asks again afterwards. If both are refused or
+  rtkit requires. With soft = hard, an RT thread that runs that long
+  without blocking gets SIGKILL: the whole app and its virtual mic vanish.
+  Two things keep the worker under it. A model load or Full/Light swap can
+  take longer, so the worker drops itself to SCHED_OTHER before applying
+  load commands (lowering needs no privilege; the reset-on-fork flag is
+  kept, since it cannot be cleared) and asks again afterwards. And a worker
+  that falls behind never runs dry, so it would never park: every 50 ms it
+  checks its voluntary context-switch count (`getrusage(RUSAGE_THREAD)`)
+  and, if it has not blocked since the last check, sleeps 1 ms (a real
+  sleep; a `park()` with a pending token does not block). So it blocks at
+  least every ~100 ms plus one chunk; the chunks it misses show up as
+  `late`. If both are refused or
   rtkit is missing, it logs one line and sets a utilisation clamp of 1024
   instead. That keeps it on a big core at full clock (without it a chunk
   took 6–9 ms on an M2 efficiency core instead of ~3.4 ms), but under CPU
@@ -180,7 +187,8 @@ virtual mic ◄─ limiter ◄─ out gain ◄─ wet mix ◄─ de-ess ◄─ b
   ~3 ms of graph buffering. 3.34 ms mean / 3.50 ms max per chunk idle.
   With rtkit priority there were zero starvation events in 10 minutes
   with all 8 cores busy compiling. At normal priority the same load
-  starved thousands of times, whatever the margin. MARGIN_MS = 8 is the
+  starved at every margin tried (up to 26 ms); at margin 4 ms that was
+  thousands of events in 10 minutes. MARGIN_MS = 8 is the
   smallest value that was zero-late in both 10-minute load runs.
 
 ## Audio I/O (PipeWire)

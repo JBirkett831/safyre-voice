@@ -607,7 +607,9 @@ plus about one quantum (2.67 ms). Margin decision: **MARGIN_MS = 8**
 (was 4). At 6 the -j8 run still had one starvation event. At 8 both
 10-minute runs had none, for +4 ms over the first build: 28 ms end to
 end at quantum 128, within the ≈ 30 ms target (owner decision:
-glitch-free beats latency).
+glitch-free beats latency). Headroom is thin: the -j2 run's worst chunk
+(9.5 ms) is close to the ≈ 10.7 ms budget at margin 8, so rare late
+events under other loads can't be ruled out.
 Where rtkit is missing or refuses, the worker runs at normal priority as
 before. Lateness under load is then likely, and the window shows the
 count.
