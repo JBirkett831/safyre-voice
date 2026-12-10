@@ -115,7 +115,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 16];
     let (ca, ra) = a.split_at(a.len() / 16 * 16);
     let (cb, rb) = b.split_at(ca.len());
-    for (x, y) in ca.chunks_exact(16).zip(cb.chunks_exact(16)) {
+    for (x, y) in ca.as_chunks::<16>().0.iter().zip(cb.as_chunks::<16>().0) {
         for i in 0..16 {
             acc[i] += x[i] * y[i];
         }
@@ -462,7 +462,7 @@ impl Llvc {
         } = &mut self.sc;
 
         // in_conv: [13][512], ReLU.
-        for (c, w) in self.in_conv.chunks_exact(KIN).enumerate() {
+        for (c, w) in self.in_conv.as_chunks::<KIN>().0.iter().enumerate() {
             for f in 0..FRAMES {
                 xin[f * ENC + c] = dot(w, &x[f * L..f * L + KIN]).max(0.0);
             }
@@ -492,7 +492,7 @@ impl Llvc {
                 relu(r);
             }
             l.pw.apply(h, h2);
-            for r in h2.chunks_exact_mut(ENC) {
+            for r in h2.as_chunks_mut::<ENC>().0 {
                 l.ln2.apply(r);
                 relu(r);
             }
@@ -503,7 +503,7 @@ impl Llvc {
 
         // Label integration and projections to the decoder width.
         li.copy_from_slice(e);
-        for r in li.chunks_exact_mut(ENC) {
+        for r in li.as_chunks_mut::<ENC>().0 {
             for (v, l) in r.iter_mut().zip(&self.label) {
                 *v *= l;
             }
@@ -539,19 +539,28 @@ impl Llvc {
         for ((t, x), y) in t1.iter_mut().zip(q).zip(a.iter()) {
             *t = x + y;
         }
-        t1.chunks_exact_mut(DEC).for_each(|r| self.norm[0].apply(r));
+        t1.as_chunks_mut::<DEC>()
+            .0
+            .iter_mut()
+            .for_each(|r| self.norm[0].apply(r));
         self.ca.apply(t1, mem_ctx, a, mha);
         for (x, y) in t1.iter_mut().zip(a.iter()) {
             *x += y;
         }
-        t1.chunks_exact_mut(DEC).for_each(|r| self.norm[1].apply(r));
+        t1.as_chunks_mut::<DEC>()
+            .0
+            .iter_mut()
+            .for_each(|r| self.norm[1].apply(r));
         self.lin1.apply(t1, ff);
         relu(ff);
         self.lin2.apply(ff, a);
         for (x, y) in t1.iter_mut().zip(a.iter()) {
             *x += y;
         }
-        t1.chunks_exact_mut(DEC).for_each(|r| self.norm[2].apply(r));
+        t1.as_chunks_mut::<DEC>()
+            .0
+            .iter_mut()
+            .for_each(|r| self.norm[2].apply(r));
 
         // proj_d2e, skip connection with the label-integrated encoding, mask.
         for f in 0..FRAMES {
@@ -577,10 +586,10 @@ impl Llvc {
             for k in 0..KOUT {
                 kern[k] = dot(&wt[k * ENC..(k + 1) * ENC], xf);
             }
-            for k in 0..KOUT {
+            for (k, kv) in kern.iter().enumerate() {
                 let n = f * L + k;
                 if n >= pad && n < pad + CHUNK {
-                    acc[n - pad] += kern[k];
+                    acc[n - pad] += kv;
                 }
             }
         }
@@ -642,8 +651,10 @@ mod tests {
         let Some(y) = run("llvc") else { return };
         let g: Vec<f32> = std::fs::read(golden_path())
             .expect("golden_llvc.bin")
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(g.len(), 3 * CHUNK);
         let worst = y

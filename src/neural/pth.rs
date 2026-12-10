@@ -471,10 +471,10 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
     let V::Dict(model, _) = model else {
         return Err(format!("\"model\" is a {}, not a dict", kind(&model)));
     };
-    if let Some(bo) = zip.get(&format!("{prefix}byteorder")) {
-        if &b[bo.start..bo.start + bo.len] != b"little" {
-            return Err("checkpoint byteorder is not little-endian".into());
-        }
+    if let Some(bo) = zip.get(&format!("{prefix}byteorder"))
+        && &b[bo.start..bo.start + bo.len] != b"little"
+    {
+        return Err("checkpoint byteorder is not little-endian".into());
     }
     // Hostile pickles can reference one big storage many times; never emit more
     // floats than the archive file itself could hold.
@@ -511,8 +511,10 @@ fn read_pth_bytes(b: &[u8]) -> Result<Vec<Tensor>, String> {
         }
         let raw = &b[se.start + lo..se.start + hi];
         let data = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         out.push(Tensor {
             name: name.to_string(),

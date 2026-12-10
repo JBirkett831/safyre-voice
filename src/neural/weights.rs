@@ -44,8 +44,10 @@ pub fn read_llvc(path: &Path) -> Result<Vec<Tensor>, String> {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(bad)?;
         let data = take(n)?
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         out.push(Tensor { name, shape, data });
     }

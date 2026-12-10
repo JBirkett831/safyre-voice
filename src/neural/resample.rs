@@ -269,7 +269,7 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(peak, RESAMPLE_DELAY_48);
-        assert!(RESAMPLE_DELAY_48 <= 96, "over 2 ms combined");
+        const { assert!(RESAMPLE_DELAY_48 <= 96, "over 2 ms combined") };
     }
 
     #[test]

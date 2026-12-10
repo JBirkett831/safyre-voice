@@ -385,8 +385,7 @@ fn bench_neural(p: &params::Params) -> Result<(), String> {
     }
     let (mut sum, mut max, mut n) = (0f64, 0f64, 0usize);
     let mut y = [0.0f32; CHUNK];
-    for c in x.chunks_exact(CHUNK) {
-        let c: &[f32; CHUNK] = c.try_into().unwrap();
+    for c in x.as_chunks::<CHUNK>().0 {
         let t = std::time::Instant::now();
         m.process(c, &mut y);
         let d = t.elapsed().as_secs_f64();

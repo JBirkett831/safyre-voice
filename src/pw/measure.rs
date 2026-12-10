@@ -377,7 +377,7 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
             p.quantum as f32 / SR * 1000.0,
             engine.shared.quantum.load(Relaxed)
         );
-        if stim.is_some() {
+        if let Some(s) = &stim {
             ep.enabled = true;
             engine.update(&ep)?;
             // let the worker load the model before recording starts
@@ -385,7 +385,7 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
             rec_on.store(true, Relaxed);
             std::thread::sleep(Duration::from_millis(50));
             kind.store(3, Relaxed);
-            let secs = stim.as_ref().unwrap().len() as f32 / SR + 2.5;
+            let secs = s.len() as f32 / SR + 2.5;
             // the number is only the neural path's if it was what was
             // heard for the whole stimulus
             let until = Instant::now() + Duration::from_secs_f32(secs);
@@ -551,8 +551,10 @@ mod tests {
 
     #[test]
     fn envelope_lag_of_neural_conversion() {
-        let mut p = Params::default();
-        p.neural = true;
+        let p = Params {
+            neural: true,
+            ..Default::default()
+        };
         let m = match crate::neural::load_model_from(&crate::neural::models_dir(), &p.neural_model)
         {
             Ok(m) => m,
