@@ -250,6 +250,12 @@ fn headless(args: &[String]) -> Result<(), String> {
     }
     let seconds: Option<f64> = opt(args, "--seconds").and_then(|s| s.parse().ok());
     let _lock = params::instance_lock()?;
+    // restores the headset's profile on a normal exit (--seconds), declared
+    // before the engine so it drops after it
+    let mut bt = safyre_voice::bt::BtMic::default();
+    if let Err(e) = bt.track(p.input_device.as_deref()) {
+        eprintln!("bluetooth: {e}");
+    }
     let engine = safyre_voice::pw::Engine::start(&p)?;
     println!(
         "Safyre Voice running ({} preset) — select \"{}\" as the microphone in your apps. Ctrl-C quits.",

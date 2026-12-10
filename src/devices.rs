@@ -52,9 +52,29 @@ pub fn parse(json: &str) -> Devices {
 }
 
 pub fn list() -> Devices {
-    match std::process::Command::new("pw-dump").output() {
+    let mut d = match std::process::Command::new("pw-dump").output() {
         Ok(o) if o.status.success() => parse(&String::from_utf8_lossy(&o.stdout)),
         _ => Devices::default(),
+    };
+    add_bt_mics(&mut d, &crate::bt::cards());
+    d
+}
+
+/// Bluetooth headsets in their music profile have no microphone node yet:
+/// offer the microphone anyway (choosing it switches the profile, see
+/// `bt::BtMic`).
+fn add_bt_mics(d: &mut Devices, cards: &[crate::bt::Card]) {
+    for c in cards {
+        let listed = d
+            .sources
+            .iter()
+            .any(|s| crate::bt::address_of(&s.name).as_deref() == Some(c.address.as_str()));
+        if !listed && c.mic_profile().is_some() {
+            d.sources.push(Device {
+                name: c.mic_node(),
+                description: format!("{} (headset microphone)", c.description),
+            });
+        }
     }
 }
 
@@ -81,5 +101,39 @@ mod tests {
         );
         assert_eq!(d.sinks[0].description, "Speakers");
         assert_eq!(parse("garbage"), Devices::default());
+    }
+
+    #[test]
+    fn offers_mic_of_bluetooth_headset_in_music_profile() {
+        let card = |active: &str| crate::bt::Card {
+            name: "bluez_card.30_7A_D2_74_72_08".into(),
+            address: "30:7A:D2:74:72:08".into(),
+            description: "AirPods Pro".into(),
+            active: active.into(),
+            profiles: vec![
+                crate::bt::Profile {
+                    name: "a2dp-sink".into(),
+                    sources: 0,
+                    priority: 18,
+                    available: true,
+                },
+                crate::bt::Profile {
+                    name: "headset-head-unit".into(),
+                    sources: 1,
+                    priority: 30,
+                    available: true,
+                },
+            ],
+        };
+        let mut d = Devices::default();
+        add_bt_mics(&mut d, &[card("a2dp-sink")]);
+        assert_eq!(d.sources[0].name, "bluez_input.30:7A:D2:74:72:08");
+        assert_eq!(d.sources[0].description, "AirPods Pro (headset microphone)");
+        // already listed (or on the headset profile): not twice
+        add_bt_mics(&mut d, &[card("a2dp-sink")]);
+        assert_eq!(d.sources.len(), 1);
+        let mut d = Devices::default();
+        add_bt_mics(&mut d, &[card("headset-head-unit")]);
+        assert!(d.sources.is_empty());
     }
 }

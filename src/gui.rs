@@ -77,6 +77,9 @@ struct App {
     download_err: Option<String>,
     /// Selected model and whether its file was there at the last check.
     model_seen: (String, bool),
+    /// Bluetooth headset mic profile switch (after `engine`: restores the
+    /// card's profile once the engine is gone).
+    bt: crate::bt::BtMic,
 }
 
 struct Download {
@@ -217,6 +220,7 @@ impl App {
             download: None,
             download_err: None,
             model_seen: (String::new(), false),
+            bt: Default::default(),
         };
         app.model_seen = (
             app.params.neural_model.clone(),
@@ -228,6 +232,10 @@ impl App {
 
     fn start(&mut self) {
         self.engine = None;
+        // a Bluetooth headset may have (re)connected in its music profile
+        if let Err(e) = self.bt.track(self.params.input_device.as_deref()) {
+            eprintln!("bluetooth: {e}");
+        }
         self.health.cycles = 0;
         self.health.last_progress = Instant::now();
         self.health.restart_at = None;
@@ -294,6 +302,11 @@ impl App {
         {
             self.start();
             return;
+        }
+        if !self.bt.tracks(self.params.input_device.as_deref())
+            && let Err(e) = self.bt.track(self.params.input_device.as_deref())
+        {
+            eprintln!("bluetooth: {e}");
         }
         if let Some(e) = &mut self.engine
             && let Err(err) = e.update(&self.params)
@@ -1186,6 +1199,7 @@ mod tests {
             download: None,
             download_err: None,
             model_seen: (String::new(), false),
+            bt: Default::default(),
         }
     }
 
