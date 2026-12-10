@@ -370,6 +370,24 @@ unsafe extern "C" fn on_output(data: *mut c_void) {
     unsafe { (lib.pw_stream_queue_buffer)(ctx.stream, b) };
 }
 
+/// Capture stream properties. With an explicit input the stream leaves the
+/// link group: WirePlumber ignores link-grouped (filter) streams when it
+/// decides to switch Bluetooth headsets (AirPods) to their microphone
+/// profile, and the device list never offers our own nodes, so no loop is
+/// possible. Following the default source keeps the link group so the
+/// session manager can never link the capture to our own virtual mic.
+fn capture_props(input: Option<&str>, common: &str, link_group: &str) -> String {
+    let route = match input {
+        Some(t) => format!("target.object={}", quote(t)),
+        None => link_group.to_string(),
+    };
+    format!(
+        "media.type=Audio media.category=Capture node.name=safyre_voice_input \
+         node.description={} {route} {common}",
+        quote("Safyre Voice input")
+    )
+}
+
 fn quote(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -428,6 +446,9 @@ pub struct Engine {
     parked_capture: Option<Box<CapCtx>>,
     parked_monitor: Option<Box<OutCtx>>,
     common: String,
+    /// Keeps the session manager from linking our own nodes to each other
+    /// (capture following a default source that is our own virtual mic).
+    link_group: String,
     /// Requested graph quantum (part of every stream's properties).
     quantum: u32,
     input: Option<String>,
@@ -463,10 +484,11 @@ impl Engine {
         shared.set_params(p);
         let pid = std::process::id();
         let common = format!(
-            "node.latency={}/48000 node.group=safyre-voice-{pid} node.link-group=safyre-voice-{pid} \
+            "node.latency={}/48000 node.group=safyre-voice-{pid} \
              audio.rate=48000 audio.channels=1 audio.position=[MONO]",
             p.quantum
         );
+        let link_group = format!("node.link-group=safyre-voice-{pid}");
         let (src_tx, src_rx) = rtrb::RingBuffer::new(RING);
         let (mon_tx, mon_rx) = rtrb::RingBuffer::new(RING);
         let (tap_tx, tap_rx) = rtrb::RingBuffer::new(TAP_RING);
@@ -510,6 +532,7 @@ impl Engine {
                 residue_cycles: 0,
             })),
             common,
+            link_group,
             quantum: p.quantum,
             input: p.input_device.clone(),
             monitor_target: p.monitor_device.clone(),
@@ -535,10 +558,11 @@ impl Engine {
             let props = format!(
                 "media.class=Audio/Source node.name={SOURCE_NAME} node.description={} \
                  media.name={} node.virtual=true priority.session=0 priority.driver=0 \
-                 device.icon-name=audio-input-microphone {}",
+                 device.icon-name=audio-input-microphone {} {}",
                 quote(SOURCE_DESCRIPTION),
                 quote(SOURCE_DESCRIPTION),
-                e.common
+                e.common,
+                e.link_group
             );
             e.source = Some(
                 e.make(
@@ -612,16 +636,7 @@ impl Engine {
             .source
             .as_ref()
             .map_or(std::ptr::null_mut(), |n| n.stream);
-        let target = match &self.input {
-            Some(t) => format!("target.object={}", quote(t)),
-            None => String::new(),
-        };
-        let props = format!(
-            "media.type=Audio media.category=Capture node.name=safyre_voice_input \
-             node.description={} {target} {}",
-            quote("Safyre Voice input"),
-            self.common
-        );
+        let props = capture_props(self.input.as_deref(), &self.common, &self.link_group);
         match self.make(
             ctx,
             "Safyre Voice input",
@@ -649,9 +664,10 @@ impl Engine {
         };
         let props = format!(
             "media.type=Audio media.category=Playback node.name=safyre_voice_monitor \
-             node.description={} {target} {}",
+             node.description={} {target} {} {}",
             quote("Safyre Voice monitor"),
-            self.common
+            self.common,
+            self.link_group
         );
         match self.make(
             ctx,
@@ -853,5 +869,33 @@ impl HasStream for CapCtx {
 impl HasStream for OutCtx {
     fn set_stream(&mut self, s: *mut pw_stream) {
         self.stream = s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_props;
+
+    const COMMON: &str = "node.latency=128/48000 node.group=safyre-voice-1";
+    const GROUP: &str = "node.link-group=safyre-voice-1";
+
+    #[test]
+    fn explicit_input_leaves_the_link_group() {
+        // WirePlumber only switches a Bluetooth headset to its microphone
+        // profile for capture streams without node.link-group
+        let p = capture_props(Some("bluez_input.30:7A:D2:74:72:08"), COMMON, GROUP);
+        assert!(
+            p.contains("target.object=\"bluez_input.30:7A:D2:74:72:08\""),
+            "{p}"
+        );
+        assert!(!p.contains("node.link-group"), "{p}");
+        assert!(p.contains("node.group=safyre-voice-1"), "{p}");
+    }
+
+    #[test]
+    fn default_input_keeps_the_link_group() {
+        let p = capture_props(None, COMMON, GROUP);
+        assert!(p.contains(GROUP), "{p}");
+        assert!(!p.contains("target.object"), "{p}");
     }
 }
