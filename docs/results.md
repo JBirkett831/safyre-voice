@@ -614,6 +614,25 @@ Where rtkit is missing or refuses, the worker runs at normal priority as
 before. Lateness under load is then likely, and the window shows the
 count.
 
+### Graph quantum larger than requested (2026-12-10)
+
+The engine asks for 128 frames, but another node can make the graph run
+1024 or 2048 (here: a `pw-cat --record` on the test source with
+`node.force-quantum`). Voice splits callbacks into 512-frame pieces, and
+the neural margin used to be sized from the pieces, so every chunk that
+completed in a callback was due before the worker could run. Now Voice
+tells the neural path the whole callback length first
+(`NeuralPath::cover`). `--measure-latency --set neural=true --set
+quantum=128`, stimulus an espeak-ng male sentence:
+
+| graph quantum | before: late chunks / margin | after: late chunks / margin | neural latency after |
+|--:|--:|--:|--:|
+| 1024 | 98 / 512 | 0 / 1024 | 48 ms |
+| 2048 | 271 / 512 | 0 / 2048 | 69 ms |
+
+The latency at these quanta is the path delay `624 + quantum + 384 + 64`
+samples plus the graph: the margin has to hold one whole callback.
+
 ### CPU
 
 `--bench --set neural=true`: 4615 chunks (60 s of input), `llvc` mean

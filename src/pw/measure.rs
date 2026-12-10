@@ -404,6 +404,12 @@ pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
                 engine.shared.dropped.load(Relaxed),
                 engine.shared.ring_fill.load(Relaxed)
             );
+            // late chunks = chopped neural voice
+            println!(
+                "neural late chunks {}  margin sized for {} frames",
+                engine.neural_status().1,
+                engine.neural_quantum()
+            );
             drop(engine);
             return Ok(());
         }

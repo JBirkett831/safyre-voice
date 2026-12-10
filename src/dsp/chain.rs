@@ -376,6 +376,10 @@ impl Voice {
 
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
         assert_eq!(input.len(), output.len());
+        // the neural margin must cover the whole callback, not one piece
+        if let Some(np) = self.neural.as_mut() {
+            np.cover(input.len());
+        }
         for (i, o) in input.chunks(MAX_BLOCK).zip(output.chunks_mut(MAX_BLOCK)) {
             self.process_block(i, o);
         }
@@ -1044,6 +1048,50 @@ mod neural_tests {
         }
         assert!(v.meters.neural, "neural not back after the swap");
         assert_eq!(sh.late.load(Ordering::Relaxed), 0);
+    }
+
+    /// The graph runs 1024/2048 frames although 128 was asked for. Voice
+    /// splits the callback into MAX_BLOCK pieces, but the worker only gets
+    /// the time between callbacks: the margin must cover the whole callback
+    /// or every chunk is late (chopped neural voice).
+    #[test]
+    fn neural_margin_covers_whole_graph_quantum() {
+        use crate::neural::worker::{NeuralState, Worker};
+        use std::sync::atomic::Ordering;
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() {
+                assert!(t.elapsed().as_secs() < 10, "timed out: {what}");
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        };
+        let x = male_speech(3.0);
+        for cb in [1024, 2048] {
+            let (w, e) = Worker::spawn();
+            let sh = w.shared();
+            w.load_identity();
+            wait("identity", &|| {
+                sh.state() == NeuralState::Ready && !sh.loading.load(Ordering::Acquire)
+            });
+            let mut p = preset("Natural").unwrap();
+            p.neural = true;
+            let mut v = Voice::new(SR, &p);
+            v.attach_neural(NeuralPath::worker(e, margin_for_quantum(128)));
+            let mut y = vec![0.0; cb];
+            for i in x.chunks_exact(cb) {
+                v.process(i, &mut y);
+                // the worker runs between callbacks, never inside one
+                if let Some(k) = v.neural.as_ref().unwrap().sent_key() {
+                    wait("worker", &|| sh.handled.load(Ordering::Acquire) > k);
+                }
+            }
+            assert_eq!(sh.late.load(Ordering::Relaxed), 0, "late chunks at {cb}");
+            assert_eq!(sh.margin_quantum.load(Ordering::Relaxed), cb as u32);
+            assert!(v.meters.neural, "neural not heard at {cb}");
+            let lat = v.neural.as_ref().unwrap().latency_samples();
+            assert_eq!(v.meters.latency, lat);
+            assert_eq!(lat as usize, 3 * 208 + margin_for_quantum(cb) + 64);
+        }
     }
 
     #[test]

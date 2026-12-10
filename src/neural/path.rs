@@ -18,7 +18,8 @@
 //!
 //! The margin covers one audio quantum. If a block arrives that is larger
 //! than the quantum the margin was sized for (the graph runs a bigger
-//! quantum than requested), the margin grows to fit it and the path
+//! quantum than requested; callers that split a callback announce its full
+//! length with [`NeuralPath::cover`]), the margin grows to fit it and the path
 //! re-primes (the caller's previous source covers meanwhile); the new
 //! quantum is published in `WorkerShared::margin_quantum`.
 //!
@@ -171,22 +172,29 @@ impl NeuralPath {
     /// their previous source for any block that returned false.
     pub fn process(&mut self, x48: &[f32], y48: &mut [f32]) -> bool {
         debug_assert_eq!(x48.len(), y48.len());
-        if x48.len() > self.quantum {
-            // A bigger quantum than the margin covers would starve every
-            // chunk: grow the margin and prime again (field writes only).
-            self.quantum = x48.len();
-            self.prime = (3 * CHUNK + margin_for_quantum(self.quantum)) as u64;
-            self.shared
-                .margin_quantum
-                .store(self.quantum as u32, Ordering::Relaxed);
-            self.stop();
-        }
+        self.cover(x48.len());
         let full = self.pos >= self.prime;
         for (&x, y) in x48.iter().zip(y48.iter_mut()) {
             self.feed(x);
             *y = self.emit();
         }
         full
+    }
+
+    /// The audio callback is `frames` long. A caller that splits a callback
+    /// into smaller `process` calls must say so first: the worker only runs
+    /// between callbacks, so the margin has to cover the whole callback.
+    /// A bigger quantum than the margin covers would starve every chunk:
+    /// grow the margin and prime again (field writes only, wait-free).
+    pub fn cover(&mut self, frames: usize) {
+        if frames > self.quantum {
+            self.quantum = frames;
+            self.prime = (3 * CHUNK + margin_for_quantum(self.quantum)) as u64;
+            self.shared
+                .margin_quantum
+                .store(self.quantum as u32, Ordering::Relaxed);
+            self.stop();
+        }
     }
 
     /// The caller stopped feeding; the next `process` primes from scratch.
@@ -225,7 +233,7 @@ impl NeuralPath {
 
     /// Key of the last chunk handed to the backend in this generation.
     #[cfg(test)]
-    fn sent_key(&self) -> Option<u64> {
+    pub(crate) fn sent_key(&self) -> Option<u64> {
         self.seq.checked_sub(1).map(|s| self.key(s))
     }
 
