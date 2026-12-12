@@ -1,6 +1,6 @@
 # Safyre Voice
 
-Live male → feminine voice changer for Linux (PipeWire). It shows up as a
+Live voice changer for Linux (PipeWire). It shows up as a
 microphone called **Safyre Voice** that Discord, OBS, browsers and any other
 app can pick. Two engines: **Natural**, pure DSP on the CPU (about 3 % of
 one core, about 12 ms from microphone signal to virtual mic for voiced
