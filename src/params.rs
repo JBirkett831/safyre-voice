@@ -54,6 +54,40 @@ pub struct Params {
     pub neural: bool,
     /// Neural checkpoint: one of `neural::MODEL_NAMES`.
     pub neural_model: String,
+    /// Which way the voice goes. Files from before it: Feminine.
+    pub direction: Direction,
+    /// The other direction's voice settings, kept while this one is used.
+    pub other: Option<VoiceSettings>,
+}
+
+/// Which way Safyre Voice moves a voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    /// Male → feminine (higher pitch and formants).
+    #[default]
+    Feminine,
+    /// Higher → masculine (lower pitch and formants).
+    Masculine,
+}
+
+/// The settings that belong to one direction: what a preset sets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSettings {
+    pub pitch_mode: PitchMode,
+    pub semitones: f32,
+    pub target_hz: f32,
+    pub formant: f32,
+    pub low_boost: f32,
+    pub formant_spectral: bool,
+    pub grain_periods: f32,
+    pub grain_mix: f32,
+    pub intonation: f32,
+    pub brightness_db: f32,
+    pub body_db: f32,
+    pub breath: f32,
+    pub deess: f32,
+    pub preset: String,
 }
 
 impl Default for Params {
@@ -63,6 +97,76 @@ impl Default for Params {
 }
 
 pub const PRESETS: [&str; 5] = ["Natural", "Calm", "Soft", "Bright", "Subtle"];
+pub const PRESETS_MASC: [&str; 4] = ["Natural", "Deep", "Soft", "Subtle"];
+
+/// The presets of a direction, in window order.
+pub fn presets(d: Direction) -> &'static [&'static str] {
+    match d {
+        Direction::Feminine => &PRESETS,
+        Direction::Masculine => &PRESETS_MASC,
+    }
+}
+
+/// A preset of the given direction, by name (any case).
+pub fn preset_for(d: Direction, name: &str) -> Option<Params> {
+    match d {
+        Direction::Feminine => preset(name),
+        Direction::Masculine => masculine_preset(name),
+    }
+}
+
+/// Masculine presets: pitch and formants down, more chest, less brightness.
+fn masculine_preset(name: &str) -> Option<Params> {
+    let base = Params {
+        semitones: -7.0,
+        target_hz: 115.0,
+        formant: 0.87,
+        low_boost: 0.92,
+        intonation: 0.0,
+        brightness_db: -2.0,
+        body_db: 3.0,
+        breath: 0.0,
+        deess: 0.2,
+        preset: "Natural".into(),
+        direction: Direction::Masculine,
+        ..preset("Natural").expect("Natural")
+    };
+    let p = match name.to_ascii_lowercase().as_str() {
+        "natural" => base,
+        "deep" => Params {
+            target_hz: 100.0,
+            semitones: -10.0,
+            formant: 0.84,
+            low_boost: 0.9,
+            body_db: 4.0,
+            preset: "Deep".into(),
+            ..base
+        },
+        "soft" => Params {
+            target_hz: 125.0,
+            semitones: -6.0,
+            formant: 0.9,
+            low_boost: 0.94,
+            body_db: 1.0,
+            brightness_db: -1.0,
+            breath: 0.1,
+            preset: "Soft".into(),
+            ..base
+        },
+        "subtle" => Params {
+            target_hz: 135.0,
+            semitones: -4.0,
+            formant: 0.94,
+            low_boost: 0.96,
+            body_db: 1.5,
+            brightness_db: -1.0,
+            preset: "Subtle".into(),
+            ..base
+        },
+        _ => return None,
+    };
+    Some(p)
+}
 
 pub fn preset(name: &str) -> Option<Params> {
     let base = Params {
@@ -91,6 +195,8 @@ pub fn preset(name: &str) -> Option<Params> {
         quantum: 128,
         neural: false,
         neural_model: "llvc".into(),
+        direction: Direction::Feminine,
+        other: None,
     };
     let p = match name.to_ascii_lowercase().as_str() {
         "natural" => base,
@@ -143,7 +249,7 @@ impl Params {
     /// Apply a preset's voice settings, keeping devices, monitor, gate and
     /// the neural choice.
     pub fn apply_preset(&mut self, name: &str) -> bool {
-        let Some(p) = preset(name) else {
+        let Some(p) = preset_for(self.direction, name) else {
             return false;
         };
         *self = Params {
@@ -158,9 +264,73 @@ impl Params {
             quantum: self.quantum,
             neural: self.neural,
             neural_model: self.neural_model.clone(),
+            direction: self.direction,
+            other: self.other.clone(),
             ..p
         };
         true
+    }
+
+    /// This direction's voice settings.
+    pub fn voice(&self) -> VoiceSettings {
+        VoiceSettings {
+            pitch_mode: self.pitch_mode,
+            semitones: self.semitones,
+            target_hz: self.target_hz,
+            formant: self.formant,
+            low_boost: self.low_boost,
+            formant_spectral: self.formant_spectral,
+            grain_periods: self.grain_periods,
+            grain_mix: self.grain_mix,
+            intonation: self.intonation,
+            brightness_db: self.brightness_db,
+            body_db: self.body_db,
+            breath: self.breath,
+            deess: self.deess,
+            preset: self.preset.clone(),
+        }
+    }
+
+    pub fn set_voice(&mut self, v: VoiceSettings) {
+        self.pitch_mode = v.pitch_mode;
+        self.semitones = v.semitones;
+        self.target_hz = v.target_hz;
+        self.formant = v.formant;
+        self.low_boost = v.low_boost;
+        self.formant_spectral = v.formant_spectral;
+        self.grain_periods = v.grain_periods;
+        self.grain_mix = v.grain_mix;
+        self.intonation = v.intonation;
+        self.brightness_db = v.brightness_db;
+        self.body_db = v.body_db;
+        self.breath = v.breath;
+        self.deess = v.deess;
+        self.preset = v.preset;
+    }
+
+    /// Change direction, keeping each side's voice settings: the side left
+    /// is stored in `other`, the side chosen comes back from it (or starts
+    /// at its Natural preset).
+    pub fn switch_direction(&mut self, d: Direction) {
+        if d == self.direction {
+            return;
+        }
+        let cur = self.voice();
+        let next = self
+            .other
+            .take()
+            .unwrap_or_else(|| preset_for(d, "Natural").expect("Natural").voice());
+        self.set_voice(next);
+        self.other = Some(cur);
+        self.direction = d;
+        // A stored side from a hand-edited file: back into range.
+        *self = std::mem::take(self).sanitized();
+    }
+
+    /// The neural voice runs: switched on, and Feminine (it is one fixed
+    /// female voice).
+    pub fn neural_on(&self) -> bool {
+        self.neural && self.direction == Direction::Feminine
     }
 
     /// Clamp every field into its supported range.
@@ -168,17 +338,18 @@ impl Params {
         fn c(v: f32, lo: f32, hi: f32, d: f32) -> f32 {
             if v.is_finite() { v.clamp(lo, hi) } else { d }
         }
-        self.semitones = c(self.semitones, -4.0, 16.0, 7.0);
-        self.target_hz = c(self.target_hz, 120.0, 320.0, 200.0);
-        self.formant = c(self.formant, 0.85, 1.4, 1.15);
+        let d = preset_for(self.direction, "Natural").expect("Natural");
+        self.semitones = c(self.semitones, -16.0, 16.0, d.semitones);
+        self.target_hz = c(self.target_hz, 60.0, 320.0, d.target_hz);
+        self.formant = c(self.formant, 0.75, 1.4, d.formant);
         self.grain_periods = c(self.grain_periods, 0.5, 2.0, 0.6);
         self.grain_mix = c(self.grain_mix, 0.0, 2.0, 0.5);
-        self.low_boost = c(self.low_boost, 1.0, 1.4, 1.15);
-        self.intonation = c(self.intonation, 0.0, 1.0, 0.1);
-        self.brightness_db = c(self.brightness_db, -6.0, 9.0, 3.0);
-        self.body_db = c(self.body_db, -12.0, 6.0, -3.0);
-        self.breath = c(self.breath, 0.0, 1.0, 0.15);
-        self.deess = c(self.deess, 0.0, 1.0, 0.4);
+        self.low_boost = c(self.low_boost, 0.8, 1.4, d.low_boost);
+        self.intonation = c(self.intonation, 0.0, 1.0, d.intonation);
+        self.brightness_db = c(self.brightness_db, -6.0, 9.0, d.brightness_db);
+        self.body_db = c(self.body_db, -12.0, 6.0, d.body_db);
+        self.breath = c(self.breath, 0.0, 1.0, d.breath);
+        self.deess = c(self.deess, 0.0, 1.0, d.deess);
         self.gate_db = c(self.gate_db, -80.0, -20.0, -60.0);
         self.output_db = c(self.output_db, -20.0, 12.0, 0.0);
         self.monitor_db = c(self.monitor_db, -40.0, 6.0, -6.0);
@@ -297,6 +468,118 @@ mod tests {
         drop(a);
         assert!(instance_lock_at(&path).is_ok());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn old_settings_load_as_feminine() {
+        let p = parse(r#"{"formant":1.2}"#).unwrap();
+        assert_eq!(p.direction, Direction::Feminine);
+        assert_eq!(p.formant, 1.2);
+        assert_eq!(p.other, None);
+    }
+
+    #[test]
+    fn switching_keeps_each_sides_voice() {
+        let mut p = Params {
+            target_hz: 210.0,
+            ..Params::default()
+        };
+        p.switch_direction(Direction::Masculine);
+        assert_eq!(p.direction, Direction::Masculine);
+        assert_eq!(p.target_hz, 115.0);
+        assert_eq!(p.formant, 0.87);
+        assert_eq!(p.preset, "Natural");
+        p.target_hz = 120.0;
+        p.switch_direction(Direction::Feminine);
+        assert_eq!(p.target_hz, 210.0);
+        p.switch_direction(Direction::Masculine);
+        assert_eq!(p.target_hz, 120.0);
+        // Same direction again: nothing moves.
+        p.switch_direction(Direction::Masculine);
+        assert_eq!(p.target_hz, 120.0);
+    }
+
+    #[test]
+    fn switching_keeps_shared_settings() {
+        let mut p = Params {
+            gate_db: -45.0,
+            output_db: 3.0,
+            input_device: Some("mic".into()),
+            monitor: true,
+            quantum: 256,
+            neural: true,
+            ..Params::default()
+        };
+        let before = p.clone();
+        p.switch_direction(Direction::Masculine);
+        p.switch_direction(Direction::Feminine);
+        assert_eq!(p.gate_db, before.gate_db);
+        assert_eq!(p.output_db, before.output_db);
+        assert_eq!(p.input_device, before.input_device);
+        assert_eq!(p.monitor, before.monitor);
+        assert_eq!(p.quantum, before.quantum);
+        assert_eq!(p.neural, before.neural);
+        assert_eq!(p.voice(), before.voice());
+    }
+
+    #[test]
+    fn neural_only_feminine() {
+        let mut p = Params {
+            neural: true,
+            ..Params::default()
+        };
+        assert!(p.neural_on());
+        p.switch_direction(Direction::Masculine);
+        assert!(!p.neural_on());
+        assert!(p.neural, "the choice is kept for Feminine");
+        p.switch_direction(Direction::Feminine);
+        assert!(p.neural_on());
+    }
+
+    #[test]
+    fn masculine_presets_go_down() {
+        let mut lowest = f32::MAX;
+        for n in PRESETS_MASC {
+            let p = preset_for(Direction::Masculine, n).unwrap();
+            assert_eq!(p.direction, Direction::Masculine);
+            assert!(p.target_hz <= 150.0, "{n}");
+            assert!(p.formant < 1.0, "{n}");
+            assert!(p.low_boost <= 1.0, "{n}");
+            assert_eq!(p.clone().sanitized(), p, "{n}");
+            lowest = lowest.min(p.target_hz);
+        }
+        assert_eq!(
+            preset_for(Direction::Masculine, "Deep").unwrap().target_hz,
+            lowest
+        );
+        assert!(preset_for(Direction::Feminine, "Deep").is_none());
+        assert_eq!(presets(Direction::Masculine), &PRESETS_MASC[..]);
+        assert_eq!(presets(Direction::Feminine), &PRESETS[..]);
+    }
+
+    #[test]
+    fn masculine_semitones_negative() {
+        let p = preset_for(Direction::Masculine, "Natural").unwrap();
+        assert!(p.semitones < 0.0);
+    }
+
+    #[test]
+    fn masculine_apply_preset_stays_masculine() {
+        let mut p = Params::default();
+        p.switch_direction(Direction::Masculine);
+        assert!(p.apply_preset("Deep"));
+        assert_eq!(p.direction, Direction::Masculine);
+        assert!(p.other.is_some(), "the feminine side is kept");
+        assert!(!p.apply_preset("Bright"), "a feminine-only preset");
+    }
+
+    #[test]
+    fn settings_round_trip_with_direction() {
+        let mut p = Params::default();
+        p.switch_direction(Direction::Masculine);
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(s.contains("\"direction\":\"masculine\""));
+        assert_eq!(parse(&s).unwrap(), p);
     }
 
     #[test]
