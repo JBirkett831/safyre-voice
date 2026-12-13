@@ -339,6 +339,9 @@ impl Params {
             if v.is_finite() { v.clamp(lo, hi) } else { d }
         }
         let d = preset_for(self.direction, "Natural").expect("Natural");
+        if self.direction == Direction::Masculine {
+            self.formant_spectral = true;
+        }
         self.semitones = c(self.semitones, -16.0, 16.0, d.semitones);
         self.target_hz = c(self.target_hz, 60.0, 320.0, d.target_hz);
         self.formant = c(self.formant, 0.75, 1.4, d.formant);
@@ -555,6 +558,21 @@ mod tests {
         assert!(preset_for(Direction::Feminine, "Deep").is_none());
         assert_eq!(presets(Direction::Masculine), &PRESETS_MASC[..]);
         assert_eq!(presets(Direction::Feminine), &PRESETS[..]);
+    }
+
+    /// The resampling formant path breaks at masculine pitch ratios
+    /// (~0.55): Masculine always uses the spectral warp.
+    #[test]
+    fn masculine_always_spectral() {
+        let mut p = preset_for(Direction::Masculine, "Natural").unwrap();
+        p.formant_spectral = false;
+        assert!(p.sanitized().formant_spectral);
+        let f = Params {
+            formant_spectral: false,
+            ..Params::default()
+        }
+        .sanitized();
+        assert!(!f.formant_spectral, "Feminine keeps the expert choice");
     }
 
     #[test]

@@ -538,11 +538,11 @@ impl Engine {
             monitor_target: p.monitor_device.clone(),
             tap: tap_rx,
             worker,
-            neural_on: p.neural,
+            neural_on: p.neural_on(),
             neural_model: p.neural_model.clone(),
             requested: RefCell::new(None),
         };
-        if p.neural {
+        if p.neural_on() {
             e.load_neural(false);
         }
         let source_ctx = Box::new(OutCtx {
@@ -701,10 +701,10 @@ impl Engine {
     pub fn update(&mut self, p: &Params) -> Result<(), String> {
         self.shared.set_params(p);
         let model_changed = p.neural_model != self.neural_model;
-        let switched_on = p.neural && !self.neural_on;
-        self.neural_on = p.neural;
+        let switched_on = p.neural_on() && !self.neural_on;
+        self.neural_on = p.neural_on();
         self.neural_model = p.neural_model.clone();
-        if p.neural && (model_changed || switched_on) {
+        if p.neural_on() && (model_changed || switched_on) {
             self.load_neural(false);
         }
         let mut r = Ok(());

@@ -244,7 +244,7 @@ fn neural_not_heard(state: NeuralState, err: &str, model: &str) -> String {
 
 /// Run the measurement and print a report. Uses `p` for the voice settings.
 pub fn run(p: &Params, stimulus: Option<&Path>) -> Result<(), String> {
-    let stim = if p.neural {
+    let stim = if p.neural_on() {
         let f = stimulus.ok_or(
             "the neural voice is measured on speech: pass --stimulus FILE.wav (a sentence; \
              `scripts/fetch-corpus.sh` downloads a corpus)",

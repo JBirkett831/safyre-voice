@@ -36,6 +36,8 @@ const WARP_HI: f32 = 3000.0;
 const PERIOD_SMOOTH: f32 = 0.8;
 /// Weight of the newest grain in the smoothed grain level (shimmer).
 const LEVEL_SMOOTH: f32 = 0.5;
+/// Lowering: a voiced grain's half-width is at most this many input periods.
+const DOWN_MAX_HALF: f32 = 1.0;
 /// Voicing (s) after which the onset YIN range follows the speaker.
 const ONSET_LEARN_S: f32 = 0.5;
 /// Lowest F0 the onset YIN looks for, relative to the speaker's reference:
@@ -520,7 +522,12 @@ impl Shifter {
         let mut h_a = period * self.grain_periods;
         let mut h_o = h_a / alpha;
         if h_o < hop {
-            h_o = hop;
+            // lowering: no wider than DOWN_MAX_HALF periods (see plan_grain)
+            h_o = if beta < 1.0 {
+                hop.min(period * DOWN_MAX_HALF).max(h_o)
+            } else {
+                hop
+            };
             h_a = h_o * alpha;
         }
         (h_a, h_o, hop)
@@ -571,9 +578,18 @@ impl Shifter {
             if self.out_period > 0.0 {
                 hop = self.out_period + (1.0 - PERIOD_SMOOTH) * (hop - self.out_period);
             }
-            // keep constant overlap with the smoothed hop
+            // keep constant overlap with the smoothed hop; lowering, a grain
+            // wider than about one input period would carry the neighbouring
+            // cycles too, and past an octave their (input) pitch wins: there
+            // the grains stay one period wide and the gaps between them grow
+            // (a low voice's quiet closed phase)
             let (h_a, h_o) = if h_o < hop {
-                (hop * self.voiced_ratio(), hop)
+                let h = if beta < 1.0 {
+                    hop.min(period * DOWN_MAX_HALF)
+                } else {
+                    hop
+                };
+                (h * self.voiced_ratio(), h)
             } else {
                 (h_a, h_o)
             };
@@ -862,7 +878,7 @@ fn sinc_table() -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::analysis;
-    use crate::dsp::intonation::PitchMode;
+    use crate::dsp::intonation::{PitchMode, SEED_F0_HIGH};
     use crate::synth;
 
     const SR: f32 = 48000.0;
@@ -950,6 +966,55 @@ mod tests {
                 (got / want - 1.0).abs() < 0.015,
                 "{f0}+{st}: {got} vs {want}"
             );
+        }
+    }
+
+    /// Masculine: a 210 Hz voice with female formants goes down to the
+    /// 115 Hz target and its formants go down (spectral warp, as presets use).
+    #[test]
+    fn output_goes_down_for_a_masculine_ratio() {
+        const FEMALE_AE: [f32; 3] = [860.0, 2050.0, 2850.0];
+        let x = synth::vowel(SR, 210.0, &FEMALE_AE, 1.2, 0.0);
+        let mut s = Shifter::new(SR);
+        s.intonation.mode = PitchMode::Target;
+        s.intonation.target_hz = 115.0;
+        s.intonation.set_seed(SEED_F0_HIGH);
+        s.alpha = 0.87;
+        s.low_boost = 0.92;
+        s.spectral = true;
+        s.grain_periods = 0.6;
+        let y = run(&mut s, &x, 128);
+        let got = analysis::f0_stats(SR, &y[28800..]).median;
+        assert!((got / 115.0 - 1.0).abs() < 0.02, "F0 {got}");
+        let a = analysis::formants(SR, &x[28800..]).unwrap();
+        let b = analysis::formants(SR, &y[28800..]).unwrap();
+        assert!(b.f2 / a.f2 < 0.92, "F2 {a:?} {b:?}");
+        assert!(b.f1 / a.f1 < 0.92, "F1 {a:?} {b:?}");
+    }
+
+    /// Lowering by more than an octave (a 220 Hz voice to 100 Hz): the
+    /// grains stay about one input period wide, so the input's own pitch
+    /// doesn't leak through (it did, and won, at ratios <= 0.5).
+    #[test]
+    fn lowering_past_an_octave_follows_the_target() {
+        const FEMALE_AE: [f32; 3] = [860.0, 2050.0, 2850.0];
+        for (f0, t) in [
+            (220.0, 100.0),
+            (250.0, 115.0),
+            (210.0, 106.0),
+            (200.0, 130.0),
+        ] {
+            let x = synth::vowel(SR, f0, &FEMALE_AE, 1.2, 0.0);
+            let mut s = Shifter::new(SR);
+            s.intonation.mode = PitchMode::Target;
+            s.intonation.target_hz = t;
+            s.intonation.set_seed(SEED_F0_HIGH);
+            s.alpha = 0.87;
+            s.spectral = true;
+            s.grain_periods = 0.6;
+            let y = run(&mut s, &x, 128);
+            let got = analysis::f0_stats(SR, &y[28800..]).median;
+            assert!((got / t - 1.0).abs() < 0.02, "{f0} -> {t}: {got}");
         }
     }
 

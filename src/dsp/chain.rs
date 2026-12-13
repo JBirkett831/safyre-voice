@@ -2,10 +2,11 @@
 //! output gain, limiter, plus a dry/wet crossfade for bypass.
 
 use super::filters::{Biquad, Envelope, coef, db_to_lin};
+use super::intonation::{SEED_F0, SEED_F0_HIGH};
 use super::noise::Noise;
 use super::shifter::{MAX_BLOCK, Shifter};
 use crate::neural::path::{NeuralPath, margin_for_quantum};
-use crate::params::Params;
+use crate::params::{Direction, Params};
 
 /// Noise gate: opens when the envelope crosses the threshold, closes only
 /// after it has stayed 12 dB below it for 200 ms, or after 1 s without
@@ -349,6 +350,10 @@ impl Voice {
         s.intonation.semitones = p.semitones;
         s.intonation.target_hz = p.target_hz;
         s.intonation.expand = p.intonation;
+        s.intonation.set_seed(match p.direction {
+            Direction::Feminine => SEED_F0,
+            Direction::Masculine => SEED_F0_HIGH,
+        });
         self.low_target = Biquad::low_shelf(sr, 250.0, p.body_db);
         self.high_target = Biquad::high_shelf(sr, 3000.0, p.brightness_db);
         self.breath.amount = p.breath;
@@ -361,7 +366,7 @@ impl Voice {
         self.out_gain_target = db_to_lin(p.output_db);
         self.leveler.on = p.auto_level;
         self.wet_target = if p.enabled { 1.0 } else { 0.0 };
-        self.neural_on = p.neural;
+        self.neural_on = p.neural_on();
     }
 
     /// Install the neural source (control thread only: drops the old one).
@@ -545,7 +550,7 @@ pub fn process_offline_in(
     models: &std::path::Path,
 ) -> Result<Vec<f32>, String> {
     let mut v = Voice::new(sr, p);
-    if p.neural {
+    if p.neural_on() {
         if sr != 48000.0 {
             return Err(format!("the neural voice runs at 48 kHz, not {sr} Hz"));
         }
@@ -567,6 +572,52 @@ mod tests {
     use crate::synth;
 
     const SR: f32 = 48000.0;
+
+    /// The neural voice is one fixed female voice: Masculine never uses it,
+    /// whatever the switch says.
+    #[test]
+    fn neural_switch_ignored_in_masculine() {
+        use crate::params::Direction;
+        let mut p = Params {
+            neural: true,
+            ..Params::default()
+        };
+        let mut c = Voice::new(SR, &p);
+        assert!(c.neural_on);
+        p.switch_direction(Direction::Masculine);
+        c.set_params(&p);
+        assert!(!c.neural_on);
+    }
+
+    #[test]
+    fn masculine_presets_make_a_male_range_voice_from_female_vowels() {
+        use crate::params::{Direction, PRESETS_MASC, preset_for};
+        let fem = |f: [f32; 3]| [f[0] * 1.17, f[1] * 1.17, f[2] * 1.15];
+        let mut x = vec![];
+        for (fm, f0) in [
+            (fem(synth::MALE_A), 205.0),
+            (fem(synth::MALE_I), 215.0),
+            (fem(synth::MALE_AE), 200.0),
+            (fem(synth::MALE_U), 220.0),
+        ] {
+            x.extend(synth::vowel(SR, f0, &fm, 1.0, 1.0));
+        }
+        for name in PRESETS_MASC {
+            let p = preset_for(Direction::Masculine, name).unwrap();
+            let y = process_offline(SR, &p, &x, 128).unwrap();
+            let f0 = analysis::f0_stats(SR, &y[48000..]).median;
+            assert!((85.0..=150.0).contains(&f0), "{name}: F0 {f0}");
+            assert!(
+                (f0 / p.target_hz - 1.0).abs() < 0.08,
+                "{name}: F0 {f0} vs {}",
+                p.target_hz
+            );
+            assert!(y.iter().all(|v| v.is_finite() && v.abs() <= CEILING));
+            assert!(analysis::dc(&y).abs() < 1e-3);
+            let dl = analysis::active_level_db(SR, &y) - analysis::active_level_db(SR, &x);
+            assert!(dl.abs() < 3.0, "{name}: level {dl}");
+        }
+    }
 
     #[test]
     fn presets_make_a_female_range_voice_from_male_vowels() {

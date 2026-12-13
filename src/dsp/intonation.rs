@@ -22,6 +22,8 @@ pub struct Intonation {
 }
 
 pub const SEED_F0: f32 = 120.0;
+/// Starting reference for Masculine (a higher voice comes in).
+pub const SEED_F0_HIGH: f32 = 200.0;
 
 impl Intonation {
     pub fn new() -> Self {
@@ -33,6 +35,14 @@ impl Intonation {
             ref_log: SEED_F0.ln(),
             tau_s: 2.0,
             voiced_s: 0.0,
+        }
+    }
+
+    /// Where the running reference starts; only until the speaker has been
+    /// heard (then it follows them).
+    pub fn set_seed(&mut self, hz: f32) {
+        if self.voiced_s == 0.0 {
+            self.ref_log = hz.max(1.0).ln();
         }
     }
 
@@ -67,7 +77,8 @@ impl Intonation {
             PitchMode::Target => self.target_hz.max(1.0).ln(),
         };
         let out = (centre + dev).clamp(60f32.ln(), 600f32.ln());
-        (out - lf).exp().clamp(0.5, 3.0)
+        // down to 0.35: Masculine takes a 250 Hz voice to ~100 Hz
+        (out - lf).exp().clamp(0.35, 3.0)
     }
 }
 
@@ -127,5 +138,18 @@ mod tests {
         let hi = 132.0 * i.ratio(132.0); // +20 % above reference
         let expected = 200.0 * 1.2f32.powf(1.5);
         assert!((hi - expected).abs() < 3.0, "{hi} {expected}");
+    }
+
+    #[test]
+    fn seed_only_before_the_speaker_is_heard() {
+        let mut i = Intonation::new();
+        i.set_seed(SEED_F0_HIGH);
+        assert!((i.reference_hz() - SEED_F0_HIGH).abs() < 0.01);
+        for _ in 0..100 {
+            i.observe(210.0, 1.0 / 210.0);
+        }
+        let heard = i.reference_hz();
+        i.set_seed(SEED_F0);
+        assert_eq!(i.reference_hz(), heard, "a heard speaker isn't reseeded");
     }
 }

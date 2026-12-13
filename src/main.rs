@@ -8,12 +8,12 @@ Safyre Voice — live male-to-feminine voice changer
 
 usage:
   safyre-voice                          open the window
-  safyre-voice --headless [--preset P] [--input NODE] [--monitor] [--seconds S] [--quiet]
+  safyre-voice --headless [--masculine] [--preset P] [--input NODE] [--monitor] [--seconds S] [--quiet]
                                         run the engine without a window
   safyre-voice --list-devices           PipeWire inputs/outputs (node names)
-  safyre-voice --process IN.wav OUT.wav [--preset P] [--block N] [--set key=value]...
+  safyre-voice --process IN.wav OUT.wav [--masculine] [--preset P] [--block N] [--set key=value]...
   safyre-voice --analyze FILE.wav...    F0, formants, levels, clicks
-  safyre-voice --eval CORPUS [--preset P] [--set key=value]... [--out DIR] [--room SNR,RT60[,LEVEL]] [--calibrate]
+  safyre-voice --eval CORPUS [--masculine] [--preset P] [--set key=value]... [--out DIR] [--room SNR,RT60[,LEVEL]] [--calibrate]
                                         female/naturalness metrics on real speech
                                         (corpus from scripts/fetch-corpus.sh); --room
                                         adds pink noise at SNR dB and a synthetic
@@ -50,9 +50,25 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 }
 
 fn params_for(args: &[String]) -> Result<params::Params, String> {
+    // --masculine: the Masculine direction (its presets, its voice); without
+    // it a --preset is a Feminine one and saved settings keep their direction
+    let masculine = args.iter().any(|a| a == "--masculine");
     let p = match opt(args, "--preset") {
-        Some(n) => params::preset(&n).ok_or(format!("unknown preset {n}"))?,
-        None => params::load(),
+        Some(n) => {
+            let dir = if masculine {
+                params::Direction::Masculine
+            } else {
+                params::Direction::Feminine
+            };
+            params::preset_for(dir, &n).ok_or(format!("unknown preset {n}"))?
+        }
+        None => {
+            let mut p = params::load();
+            if masculine {
+                p.switch_direction(params::Direction::Masculine);
+            }
+            p
+        }
     };
     // --set key=value (value parsed as JSON, else taken as a string)
     let mut v = serde_json::to_value(&p).map_err(|e| e.to_string())?;
@@ -208,7 +224,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "--bench" => {
             bench();
             let p = params_for(args)?;
-            if p.neural {
+            if p.neural_on() {
                 bench_neural(&p)?;
             }
             Ok(())
@@ -286,7 +302,7 @@ fn headless(args: &[String]) -> Result<(), String> {
                 s.dropped.load(Relaxed)
             );
         }
-        if p.neural && t0.elapsed() >= next_neural {
+        if p.neural_on() && t0.elapsed() >= next_neural {
             next_neural += std::time::Duration::from_secs(5);
             let (state, late, rt, nerr) = engine.neural_status();
             println!(
