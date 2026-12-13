@@ -687,3 +687,31 @@ Per speaker, female % of frames (F0+MFCC / MFCC) and F0 median:
   around loads was tested on a plain thread (unit test) and by hand
   (rtkit RR → OTHER with reset-on-fork kept); the swap itself was not
   exercised live under RT.
+
+## Masculine (2026-12-12): female → masculine, Natural engine
+
+CMU ARCTIC test women (slt, clb; 60 sentences) converted and scored with the same male/female classifier (trained on other speakers). Feminine numbers on this branch are byte-identical to before (`--eval --preset Natural` report diffed against 777e58b).
+
+Bar (plan): Natural ≥ 60 % of utterances classified male (F0+MFCC); new ticks ≤ Feminine Natural's 0.25/s + 20 % (0.30).
+
+| group | files | F0 med Hz | F0 IQR st | F0<140 % | F1 | F2 | F3 | tilt dB/oct | HNR dB | jitter % | shimmer % | female % (F0+MFCC) frames/utts | female % (MFCC only) frames/utts | flux dB | ticks /s | ticks per voicing edge | doubling % | SHR dB | >12 kHz dB | new ticks /s |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| converted female, Natural | 60 | 116 | 2.7 | 89.9 | 1499 | 2768 | 3631 | -10.9 | 21.5 | 1.45 | 6.1 | 25 / 0 | 64 / 90 | 2.23 | 0.69 | 0.037 | 2.4 | -16.6 | -75 | 0.29 |
+| converted female, Deep | 60 | 106 | 2.7 | 95.0 | 1587 | 2897 | 3641 | -10.8 | 22.2 | 1.43 | 6.4 | 37 / 13 | 61 / 75 | 2.17 | 0.68 | 0.035 | 2.5 | -12.3 | -76 | 0.36 |
+| converted female, Soft | 60 | 125 | 2.7 | 81.3 | 1532 | 2934 | 3902 | -9.8 | 20.1 | 1.34 | 5.9 | 17 / 3 | 67 / 92 | 2.25 | 0.66 | 0.036 | 1.8 | -21.0 | -63 | 0.31 |
+| converted female, Subtle | 60 | 135 | 2.7 | 62.2 | 816 | 2557 | 3605 | -10.7 | 20.1 | 1.29 | 5.5 | 35 / 15 | 72 / 97 | 2.32 | 0.73 | 0.039 | 1.1 | -25.3 | -73 | 0.29 |
+| real female | 60 | 185 | 2.5 | 5.0 | 554 | 2005 | 3168 | -10.0 | 18.2 | 1.42 | 5.0 | 90 / 100 | 81 / 100 | 2.37 | 0.93 | 0.063 | 0.6 | -31.1 | -75 | – |
+| real male | 150 | 115 | 4.0 | 91.3 | 378 | 1825 | 2906 | -8.8 | 12.4 | 2.03 | 8.3 | 14 / 0 | 28 / 10 | 2.25 | 1.71 | 0.073 | 3.0 | -12.4 | -76 | – |
+
+- Natural: 75 % of frames, 100 % of utterances classified male (F0+MFCC)
+- Deep: 63 % of frames, 87 % of utterances classified male (F0+MFCC)
+- Soft: 83 % of frames, 97 % of utterances classified male (F0+MFCC)
+- Subtle: 65 % of frames, 85 % of utterances classified male (F0+MFCC)
+
+With *Tune to my voice* (`--calibrate`, Natural): MFCC-only female 58 % frames / 69 % utterances (uncalibrated, same files: 64 / 89); targets clb 113 Hz ×0.836, slt 114 Hz ×0.891.
+
+Notes:
+- The LPC F1–F3 columns read high for the converted voice (F1 ≈ 1450): the low-pitched, gapped output confuses the LPC peak picker; `--analyze`'s envelope-warp estimate gives ×0.86 as set.
+- Voice colour alone (MFCC only) still reads mostly female; stronger formant lowering (0.80–0.84) did not improve it and added new ticks.
+- Deep (105 Hz, ×0.84) and Soft are above the new-tick bar (0.31–0.36/s); converted tick rates stay below real speech (0.7–0.8/s vs 0.93 female, 1.71 male).
+- Lowering past an octave needed a DSP change: voiced grains at most 1.3 input periods wide when lowering, with the level scaled by the part of the hop they cover.

@@ -37,7 +37,7 @@ const PERIOD_SMOOTH: f32 = 0.8;
 /// Weight of the newest grain in the smoothed grain level (shimmer).
 const LEVEL_SMOOTH: f32 = 0.5;
 /// Lowering: a voiced grain's half-width is at most this many input periods.
-const DOWN_MAX_HALF: f32 = 1.0;
+const DOWN_MAX_HALF: f32 = 1.3;
 /// Voicing (s) after which the onset YIN range follows the speaker.
 const ONSET_LEARN_S: f32 = 0.5;
 /// Lowest F0 the onset YIN looks for, relative to the speaker's reference:
@@ -604,7 +604,14 @@ impl Shifter {
                 mix,
                 h_a,
                 h_o,
-                gain: (self.voiced_ratio() / beta).sqrt(),
+                // lowering, grains narrower than the hop leave room between
+                // them: the level follows the part of the hop they cover
+                gain: (self.voiced_ratio() / beta).sqrt()
+                    * if beta < 1.0 {
+                        (h_o / hop).min(1.0).sqrt()
+                    } else {
+                        1.0
+                    },
                 hop,
                 voiced: true,
                 f0_in: f0,

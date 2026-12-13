@@ -1067,7 +1067,14 @@ pub fn run(
     calibrate: bool,
 ) -> Result<String, String> {
     let models = train_models(corpus)?;
-    let all_male = wavs(&corpus.join("test/male"));
+    // Feminine converts the test set's men, Masculine its women
+    let masc = p.direction == crate::params::Direction::Masculine;
+    let (src_dir, other_dir) = if masc {
+        ("test/female", "test/male")
+    } else {
+        ("test/male", "test/female")
+    };
+    let all_male = wavs(&corpus.join(src_dir));
     let speaker = |path: &PathBuf| -> String {
         let n = path.file_stem().unwrap_or_default().to_string_lossy();
         n.split('_').next().unwrap_or("").to_string()
@@ -1087,7 +1094,7 @@ pub fn run(
         .filter(|q| !calibrate || !is_cal(q))
         .cloned()
         .collect();
-    let female = load_test(&wavs(&corpus.join("test/female")), room)?;
+    let female = load_test(&wavs(&corpus.join(other_dir)), room)?;
     let male = load_test(&male_paths, room)?;
     let clean_levels: Vec<Vec<f32>> = match room {
         None => male.iter().map(|m| m.levels.clone()).collect(),
@@ -1111,7 +1118,7 @@ pub fn run(
             for path in all_male.iter().filter(|q| speaker(q) == sp && is_cal(q)) {
                 x.extend(read_test(path, room)?);
             }
-            let c = crate::calib::calibrate(SR, &x)?;
+            let c = crate::calib::calibrate_for(p.direction, SR, &x)?;
             cal_lines.push_str(&format!(
                 "  {sp}: F0 {:.0} Hz, F2 {:.0}, F3 {:.0} -> target {:.0} Hz, formants x{:.3}\n",
                 c.f0, c.f2, c.f3, c.target_hz, c.formant
@@ -1145,16 +1152,27 @@ pub fn run(
     let mut s = String::new();
     s.push_str(HEADER);
     s.push('\n');
+    let (src_name, other_name) = if masc {
+        ("real female", "real male")
+    } else {
+        ("real male", "real female")
+    };
     for (name, g) in [
-        ("real male", &male),
-        ("real female", &female),
+        (src_name, &male),
+        (other_name, &female),
         ("train male (seen)", &models.train_male),
         ("train female (seen)", &models.train_female),
     ] {
         s.push_str(&group_row(name, g, &models.full, &models.timbre).markdown());
         s.push('\n');
     }
-    let mut row = group_row("converted male", &conv, &models.full, &models.timbre);
+    let conv_name = if masc {
+        "converted female"
+    } else {
+        "converted male"
+    };
+    let mut row = group_row(conv_name, &conv, &models.full, &models.timbre);
+    let classified_male = (100.0 - row.fem_full.0, 100.0 - row.fem_full.1);
     // output ticks with no input tick 5 ms after to 40 ms before (latency)
     let new: usize = male
         .iter()
@@ -1169,6 +1187,12 @@ pub fn run(
     row.new_ticks = Some(new as f32 / conv.iter().map(|c| c.active_s).sum::<f32>().max(1e-3));
     s.push_str(&row.markdown());
     s.push('\n');
+    if masc {
+        s.push_str(&format!(
+            "\n{conv_name} classified male (F0+MFCC): {:.0} % of frames, {:.0} % of utterances\n",
+            classified_male.0, classified_male.1
+        ));
+    }
     if calibrate {
         // the same scored files without calibration, for comparison
         let plain: Vec<FileStats> = par_map(&male_paths, |path| {
@@ -1236,6 +1260,35 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Masculine evaluates the women of the test set, converted.
+    #[test]
+    fn masculine_run_converts_female_speakers() {
+        use crate::params::{Direction, preset_for};
+        use crate::synth;
+        let dir = std::env::temp_dir().join(format!("sv-eval-{}", std::process::id()));
+        let fem = |f: [f32; 3]| [f[0] * 1.17, f[1] * 1.17, f[2] * 1.15];
+        for (sub, spk, f0, fm) in [
+            ("test/male", "aaa", 110.0, synth::MALE_A),
+            ("test/female", "bbb", 210.0, fem(synth::MALE_A)),
+            ("train/male", "ccc", 105.0, synth::MALE_AE),
+            ("train/female", "ddd", 205.0, fem(synth::MALE_AE)),
+        ] {
+            let d = dir.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            for k in 0..2 {
+                let x = synth::vowel(SR, f0 + k as f32 * 5.0, &fm, 1.0, 1.0);
+                wav::write_mono(&d.join(format!("{spk}_{k}.wav")), SR as u32, &x).unwrap();
+            }
+        }
+        let p = preset_for(Direction::Masculine, "Natural").unwrap();
+        let r = run(&dir, &p, None, None, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = r.unwrap();
+        assert!(r.contains("converted female"), "{r}");
+        assert!(!r.contains("converted male"), "{r}");
+        assert!(r.contains("classified male"), "{r}");
+    }
     use crate::synth;
 
     #[test]

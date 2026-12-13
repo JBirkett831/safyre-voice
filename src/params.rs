@@ -134,8 +134,8 @@ fn masculine_preset(name: &str) -> Option<Params> {
     let p = match name.to_ascii_lowercase().as_str() {
         "natural" => base,
         "deep" => Params {
-            target_hz: 100.0,
-            semitones: -10.0,
+            target_hz: 105.0,
+            semitones: -9.0,
             formant: 0.84,
             low_boost: 0.9,
             body_db: 4.0,
