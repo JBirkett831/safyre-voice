@@ -1,11 +1,12 @@
 # Safyre Voice
 
-Live voice changer for Linux (PipeWire). It shows up as a
+Live voice changer for Linux (PipeWire), both ways: **Feminine** and
+**Masculine**. It shows up as a
 microphone called **Safyre Voice** that Discord, OBS, browsers and any other
 app can pick. Two engines: **Natural**, pure DSP on the CPU (about 3 % of
 one core, about 12 ms from microphone signal to virtual mic for voiced
 speech), and an optional **Neural voice** (the LLVC model, one fixed female
-voice, about 28 ms; see below). Both figures exclude the microphone's own
+voice, about 28 ms; Feminine only; see below). Both figures exclude the microphone's own
 buffering.
 
 ## Use
@@ -53,6 +54,28 @@ safyre-voice --synth OUT.wav              synthetic 110 Hz male vowels
 
 `scripts/install-user.sh` adds a launcher to `~/.local/share/applications`
 pointing at this checkout's release binary (`--remove` undoes it).
+
+## Masculine
+
+The **Feminine | Masculine** choice above the presets picks the direction.
+Each side keeps its own voice settings (pitch, formants, melody, tone,
+preset); devices, monitor, gate, output and the neural choice are shared.
+Settings files from before keep working as Feminine.
+
+* Natural engine only: the neural model is one female voice, so in
+  Masculine its switch is greyed out ("Neural voice is feminine only").
+* Presets **Natural** (115 Hz, formants −13 %), **Deep** (105 Hz, −16 %),
+  **Soft** (125 Hz, −10 %), **Subtle** (135 Hz, −6 %), with more chest and
+  less brightness. Sliders: pitch 80–150 Hz (or −14…0 st), formants
+  −20…0 %.
+* **Tune to my voice** picks a 105–130 Hz target and formants −8…−20 % from
+  the speaker's own pitch and formants (against the average woman of the
+  test corpus).
+* Lowering past an octave works (a 250 Hz voice to 105 Hz): when lowering,
+  each pitch grain stays about one input period wide.
+* Command line: `--masculine` before `--preset` (e.g. `--process IN OUT
+  --masculine --preset Deep`, `--eval CORPUS --masculine`).
+* Measurements: `docs/results.md`, "Masculine".
 
 ## How it sounds female
 
