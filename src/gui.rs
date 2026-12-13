@@ -4,7 +4,7 @@
 use crate::devices::{self, Devices};
 use crate::dsp::filters::lin_to_db;
 use crate::dsp::intonation::PitchMode;
-use crate::params::{self, PRESETS, Params};
+use crate::params::{self, Direction, Params};
 use crate::pw::{Engine, SOURCE_DESCRIPTION};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Vec2,
@@ -96,22 +96,70 @@ struct NeuralUi {
     offer_download: bool,
     /// Say that the neural voice is loading.
     loading: bool,
+    /// Masculine: the switch is greyed with [`NEURAL_FEMININE_ONLY`].
+    feminine_only: bool,
+}
+
+pub const NEURAL_FEMININE_ONLY: &str = "Neural voice is feminine only";
+
+/// The pitch slider's range: up for Feminine, down for Masculine.
+fn pitch_range(d: Direction, mode: PitchMode) -> std::ops::RangeInclusive<f32> {
+    match (d, mode) {
+        (Direction::Feminine, PitchMode::Target) => 150.0..=260.0,
+        (Direction::Feminine, PitchMode::Semitones) => 0.0..=14.0,
+        (Direction::Masculine, PitchMode::Target) => 80.0..=150.0,
+        (Direction::Masculine, PitchMode::Semitones) => -14.0..=0.0,
+    }
+}
+
+fn formant_range(d: Direction) -> std::ops::RangeInclusive<f32> {
+    match d {
+        Direction::Feminine => 1.0..=1.3,
+        Direction::Masculine => 0.80..=1.0,
+    }
+}
+
+fn low_formant_range(d: Direction) -> std::ops::RangeInclusive<f32> {
+    match d {
+        Direction::Feminine => 1.0..=1.3,
+        Direction::Masculine => 0.85..=1.0,
+    }
+}
+
+/// A formant ratio as the change it makes: "+15 %", "−13 %".
+fn formant_text(v: f32) -> String {
+    let pct = ((v - 1.0) * 100.0).round();
+    if pct < 0.0 {
+        format!("\u{2212}{:.0} %", -pct)
+    } else {
+        format!("+{pct:.0} %")
+    }
 }
 
 /// `in_use`: the engine has a neural model running or the neural output is
 /// heard; `loading`: a model load is pending. With Neural on but no model
 /// yet, the Natural controls stay usable.
 fn neural_ui(
+    direction: Direction,
     neural: bool,
     model_present: bool,
     downloading: bool,
     in_use: bool,
     loading: bool,
 ) -> NeuralUi {
+    if direction == Direction::Masculine {
+        return NeuralUi {
+            voice_enabled: true,
+            offer_download: false,
+            loading: false,
+            feminine_only: true,
+        };
+    }
     NeuralUi {
         voice_enabled: !(neural && in_use),
         offer_download: neural && !model_present && !downloading,
         loading: neural && loading,
+        feminine_only: false,
     }
 }
 
@@ -388,8 +436,9 @@ impl App {
             return;
         }
         self.calib_msg = Some("Analysing…".into());
+        let d = self.params.direction;
         self.calib_job = Some(std::thread::spawn(move || {
-            crate::calib::calibrate(crate::SR, &buf)
+            crate::calib::calibrate_for(d, crate::SR, &buf)
         }));
     }
 
@@ -399,10 +448,10 @@ impl App {
         self.params.formant = (c.formant * 100.0).round() / 100.0;
         self.params.preset = "Custom".into();
         self.calib_msg = Some(format!(
-            "Your voice ≈ {:.0} Hz → {:.0} Hz, formants +{:.0} %",
+            "Your voice ≈ {:.0} Hz → {:.0} Hz, formants {}",
             c.f0,
             self.params.target_hz,
-            (self.params.formant - 1.0) * 100.0
+            formant_text(self.params.formant)
         ));
         self.changed();
     }
@@ -737,6 +786,7 @@ impl App {
             )
         });
         let state = neural_ui(
+            self.params.direction,
             self.params.neural,
             present,
             self.download.is_some(),
@@ -744,6 +794,28 @@ impl App {
             loading,
         );
         self.neural_switch(ui, width, &state);
+
+        // Feminine | Masculine: each side keeps its own voice settings
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let w: f32 = 2.0 * 104.0 + 8.0;
+            ui.add_space(((width - w) / 2.0).max(0.0));
+            for (d, name) in [
+                (Direction::Feminine, "Feminine"),
+                (Direction::Masculine, "Masculine"),
+            ] {
+                if pill(ui, self.params.direction == d, name, 104.0).clicked()
+                    && self.params.direction != d
+                {
+                    self.params.switch_direction(d);
+                    // a tuning under way was for the other side
+                    self.calib = None;
+                    self.calib_job = None;
+                    self.calib_msg = None;
+                    self.changed();
+                }
+            }
+        });
 
         section(ui, "PRESET");
         let mut ch = false;
@@ -757,7 +829,7 @@ impl App {
             }
             // two centred rows (three + two) so the pills keep their width
             let pw = ((width - 2.0 * 6.0) / 3.0).min(84.0);
-            for row in PRESETS.chunks(3) {
+            for row in params::presets(self.params.direction).chunks(3) {
                 ui.horizontal(|ui| {
                     let n = row.len() as f32;
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -822,21 +894,17 @@ impl App {
                 ui.label(RichText::new(m).small().color(DIM));
             }
             let p = &mut self.params;
+            let range = pitch_range(p.direction, p.pitch_mode);
             ch |= match p.pitch_mode {
-                PitchMode::Target => {
-                    slider(ui, width, "Pitch", &mut p.target_hz, 150.0..=260.0, |v| {
-                        format!("{v:.0} Hz")
-                    })
-                }
-                PitchMode::Semitones => {
-                    slider(ui, width, "Pitch", &mut p.semitones, 0.0..=14.0, |v| {
-                        format!("+{v:.1} st")
-                    })
-                }
+                PitchMode::Target => slider(ui, width, "Pitch", &mut p.target_hz, range, |v| {
+                    format!("{v:.0} Hz")
+                }),
+                PitchMode::Semitones => slider(ui, width, "Pitch", &mut p.semitones, range, |v| {
+                    format!("{v:+.1} st")
+                }),
             };
-            ch |= slider(ui, width, "Formants", &mut p.formant, 1.0..=1.3, |v| {
-                format!("+{:.0} %", (v - 1.0) * 100.0)
-            });
+            let range = formant_range(p.direction);
+            ch |= slider(ui, width, "Formants", &mut p.formant, range, formant_text);
             ch |= slider(ui, width, "Melody", &mut p.intonation, 0.0..=0.6, |v| {
                 format!("+{:.0} %", v * 100.0)
             });
@@ -870,13 +938,14 @@ impl App {
             let p = &mut self.params;
             ch |= ui
                 .add_enabled_ui(state.voice_enabled, |ui| {
+                    let range = low_formant_range(p.direction);
                     slider(
                         ui,
                         width,
                         "Low formants",
                         &mut p.low_boost,
-                        1.0..=1.3,
-                        |v| format!("+{:.0} %", (v - 1.0) * 100.0),
+                        range,
+                        formant_text,
                     )
                 })
                 .inner;
@@ -934,6 +1003,11 @@ impl App {
     /// error lines.
     fn neural_switch(&mut self, ui: &mut egui::Ui, width: f32, state: &NeuralUi) {
         ui.add_space(4.0);
+        if state.feminine_only {
+            ui.add_enabled_ui(false, |ui| switch(ui, width, false, "Neural voice"));
+            ui.label(RichText::new(NEURAL_FEMININE_ONLY).small().color(DIM));
+            return;
+        }
         if switch(ui, width, self.params.neural, "Neural voice").clicked() {
             self.params.neural = !self.params.neural;
             self.changed();
@@ -1142,6 +1216,61 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::Direction;
+
+    /// Masculine: the neural voice can't run, so nothing about it is
+    /// offered and the voice controls stay usable, with the note.
+    #[test]
+    fn masculine_neural_is_feminine_only() {
+        for neural in [false, true] {
+            for present in [false, true] {
+                let s = neural_ui(Direction::Masculine, neural, present, false, false, true);
+                assert_eq!(
+                    s,
+                    NeuralUi {
+                        voice_enabled: true,
+                        offer_download: false,
+                        loading: false,
+                        feminine_only: true,
+                    }
+                );
+            }
+        }
+        assert_eq!(NEURAL_FEMININE_ONLY, "Neural voice is feminine only");
+    }
+
+    #[test]
+    fn slider_ranges_follow_the_direction() {
+        use Direction::*;
+        assert_eq!(pitch_range(Feminine, PitchMode::Target), 150.0..=260.0);
+        assert_eq!(pitch_range(Feminine, PitchMode::Semitones), 0.0..=14.0);
+        assert_eq!(formant_range(Feminine), 1.0..=1.3);
+        assert_eq!(low_formant_range(Feminine), 1.0..=1.3);
+        assert_eq!(pitch_range(Masculine, PitchMode::Target), 80.0..=150.0);
+        assert_eq!(pitch_range(Masculine, PitchMode::Semitones), -14.0..=0.0);
+        assert_eq!(formant_range(Masculine), 0.80..=1.0);
+        assert_eq!(low_formant_range(Masculine), 0.85..=1.0);
+        // every masculine preset sits inside its sliders
+        for n in crate::params::PRESETS_MASC {
+            let q = crate::params::preset_for(Masculine, n).unwrap();
+            assert!(
+                pitch_range(Masculine, PitchMode::Target).contains(&q.target_hz),
+                "{n}"
+            );
+            assert!(
+                pitch_range(Masculine, PitchMode::Semitones).contains(&q.semitones),
+                "{n}"
+            );
+            assert!(formant_range(Masculine).contains(&q.formant), "{n}");
+            assert!(low_formant_range(Masculine).contains(&q.low_boost), "{n}");
+        }
+    }
+
+    #[test]
+    fn calibration_message_says_down_in_masculine() {
+        assert_eq!(formant_text(0.87), "−13 %");
+        assert_eq!(formant_text(1.15), "+15 %");
+    }
 
     #[test]
     fn neural_off_keeps_voice_controls_and_offers_nothing() {
@@ -1150,11 +1279,19 @@ mod tests {
                 for in_use in [false, true] {
                     for loading in [false, true] {
                         assert_eq!(
-                            neural_ui(false, present, downloading, in_use, loading),
+                            neural_ui(
+                                Direction::Feminine,
+                                false,
+                                present,
+                                downloading,
+                                in_use,
+                                loading
+                            ),
                             NeuralUi {
                                 voice_enabled: true,
                                 offer_download: false,
                                 loading: false,
+                                feminine_only: false,
                             }
                         );
                     }
@@ -1166,17 +1303,17 @@ mod tests {
     #[test]
     fn neural_on_grays_voice_only_in_use_and_offers_missing_model_once() {
         // no model yet: Natural controls usable, download offered
-        let s = neural_ui(true, false, false, false, false);
+        let s = neural_ui(Direction::Feminine, true, false, false, false, false);
         assert!(s.voice_enabled);
         assert!(s.offer_download);
         // model running: voice controls grayed
-        assert!(!neural_ui(true, true, false, true, false).voice_enabled);
+        assert!(!neural_ui(Direction::Feminine, true, true, false, true, false).voice_enabled);
         // present model: nothing to download
-        assert!(!neural_ui(true, true, false, false, false).offer_download);
+        assert!(!neural_ui(Direction::Feminine, true, true, false, false, false).offer_download);
         // a download already running: no second button
-        assert!(!neural_ui(true, false, true, false, false).offer_download);
+        assert!(!neural_ui(Direction::Feminine, true, false, true, false, false).offer_download);
         // loading is said
-        assert!(neural_ui(true, true, false, false, true).loading);
+        assert!(neural_ui(Direction::Feminine, true, true, false, false, true).loading);
     }
 
     fn test_app(p: Params) -> App {
