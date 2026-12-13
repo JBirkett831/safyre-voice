@@ -71,8 +71,11 @@ pub enum Direction {
     Masculine,
 }
 
-/// The settings that belong to one direction: what a preset sets.
+/// The settings that belong to one direction: what a preset sets. Fields
+/// missing from a file are filled from that direction's Natural preset by
+/// [`parse`]; `default` is only the last resort.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VoiceSettings {
     pub pitch_mode: PitchMode,
     pub semitones: f32,
@@ -88,6 +91,12 @@ pub struct VoiceSettings {
     pub breath: f32,
     pub deess: f32,
     pub preset: String,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Params::default().voice()
+    }
 }
 
 impl Default for Params {
@@ -411,8 +420,23 @@ pub fn load_checked() -> (Params, Option<String>) {
 /// path (0.75 periods); they move to the spectral path with its own tuned
 /// length, so an unchanged preset stays that preset.
 fn parse(text: &str) -> serde_json::Result<Params> {
-    let v: serde_json::Value = serde_json::from_str(text)?;
+    let mut v: serde_json::Value = serde_json::from_str(text)?;
     let old = v.is_object() && v.get("formant_spectral").is_none();
+    // the stored other side: what's missing comes from its own Natural
+    let masc = v.get("direction").and_then(|d| d.as_str()) == Some("masculine");
+    let other_dir = if masc {
+        Direction::Feminine
+    } else {
+        Direction::Masculine
+    };
+    if let Some(o) = v.get_mut("other").and_then(|o| o.as_object_mut())
+        && let Ok(serde_json::Value::Object(d)) =
+            serde_json::to_value(preset_for(other_dir, "Natural").expect("Natural").voice())
+    {
+        for (k, val) in d {
+            o.entry(k).or_insert(val);
+        }
+    }
     let mut p: Params = serde_json::from_value(v)?;
     if old && (p.grain_periods - 0.75).abs() < 1e-6 {
         p.grain_periods = preset("Natural").unwrap().grain_periods;
@@ -589,6 +613,29 @@ mod tests {
         assert_eq!(p.direction, Direction::Masculine);
         assert!(p.other.is_some(), "the feminine side is kept");
         assert!(!p.apply_preset("Bright"), "a feminine-only preset");
+    }
+
+    /// A stored side from an older version (one voice field missing) still
+    /// loads, filled in from that side's Natural preset; the file is kept.
+    #[test]
+    fn other_side_missing_a_field_still_loads() {
+        let mut p = Params::default();
+        p.switch_direction(Direction::Masculine);
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["other"].as_object_mut().unwrap().remove("deess");
+        let q = parse(&v.to_string()).expect("loads");
+        assert_eq!(q.target_hz, p.target_hz);
+        let other = q.other.unwrap();
+        assert_eq!(other.target_hz, 200.0);
+        assert_eq!(other.deess, preset("Natural").unwrap().deess);
+        // the other way round: a stored Masculine side gets Masculine values
+        let mut p = Params::default();
+        p.switch_direction(Direction::Masculine);
+        p.switch_direction(Direction::Feminine);
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["other"].as_object_mut().unwrap().remove("target_hz");
+        let q = parse(&v.to_string()).expect("loads");
+        assert_eq!(q.other.unwrap().target_hz, 115.0);
     }
 
     #[test]

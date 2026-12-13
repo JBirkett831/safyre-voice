@@ -102,6 +102,13 @@ struct NeuralUi {
 
 pub const NEURAL_FEMININE_ONLY: &str = "Neural voice is feminine only";
 
+/// The tone sliders' ranges (both directions).
+const MELODY: std::ops::RangeInclusive<f32> = 0.0..=0.6;
+const BREATH: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+const BRIGHTNESS: std::ops::RangeInclusive<f32> = -3.0..=8.0;
+const CHEST: std::ops::RangeInclusive<f32> = -10.0..=6.0;
+const DEESS: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+
 /// The pitch slider's range: up for Feminine, down for Masculine.
 fn pitch_range(d: Direction, mode: PitchMode) -> std::ops::RangeInclusive<f32> {
     match (d, mode) {
@@ -124,6 +131,12 @@ fn low_formant_range(d: Direction) -> std::ops::RangeInclusive<f32> {
         Direction::Feminine => 1.0..=1.3,
         Direction::Masculine => 0.85..=1.0,
     }
+}
+
+/// A model file just appeared: load it if the neural voice can run (on, and
+/// Feminine; in Masculine it would load and never be heard).
+fn reload_on_model(appeared: bool, p: &Params) -> bool {
+    appeared && p.neural_on()
 }
 
 /// A formant ratio as the change it makes: "+15 %", "−13 %".
@@ -542,9 +555,10 @@ impl App {
     fn watch_model(&mut self) -> bool {
         let name = &self.params.neural_model;
         let present = crate::neural::model_path(name).exists();
-        if model_appeared(&self.model_seen, name, present)
-            && self.params.neural
-            && let Some(e) = &self.engine
+        if reload_on_model(
+            model_appeared(&self.model_seen, name, present),
+            &self.params,
+        ) && let Some(e) = &self.engine
         {
             e.reload_neural();
         }
@@ -905,12 +919,12 @@ impl App {
             };
             let range = formant_range(p.direction);
             ch |= slider(ui, width, "Formants", &mut p.formant, range, formant_text);
-            ch |= slider(ui, width, "Melody", &mut p.intonation, 0.0..=0.6, |v| {
+            ch |= slider(ui, width, "Melody", &mut p.intonation, MELODY, |v| {
                 format!("+{:.0} %", v * 100.0)
             });
         });
         let p = &mut self.params;
-        ch |= slider(ui, width, "Breath", &mut p.breath, 0.0..=1.0, |v| {
+        ch |= slider(ui, width, "Breath", &mut p.breath, BREATH, |v| {
             format!("{:.0} %", v * 100.0)
         });
         ch |= slider(
@@ -918,7 +932,7 @@ impl App {
             width,
             "Brightness",
             &mut p.brightness_db,
-            -3.0..=8.0,
+            BRIGHTNESS,
             |v| format!("{v:+.1} dB"),
         );
 
@@ -949,10 +963,10 @@ impl App {
                     )
                 })
                 .inner;
-            ch |= slider(ui, width, "Chest", &mut p.body_db, -10.0..=3.0, |v| {
+            ch |= slider(ui, width, "Chest", &mut p.body_db, CHEST, |v| {
                 format!("{v:+.1} dB")
             });
-            ch |= slider(ui, width, "De-ess", &mut p.deess, 0.0..=1.0, |v| {
+            ch |= slider(ui, width, "De-ess", &mut p.deess, DEESS, |v| {
                 format!("{:.0} %", v * 100.0)
             });
             ch |= slider(
@@ -1103,7 +1117,7 @@ impl App {
                 .color(DIM),
             );
             let nq = e.neural_quantum();
-            if self.params.neural && nq > e.quantum() {
+            if self.params.neural_on() && nq > e.quantum() {
                 ui.label(
                     RichText::new(format!(
                         "Neural voice: the audio system runs {nq} frames (asked {}), more delay",
@@ -1264,6 +1278,47 @@ mod tests {
             assert!(formant_range(Masculine).contains(&q.formant), "{n}");
             assert!(low_formant_range(Masculine).contains(&q.low_boost), "{n}");
         }
+    }
+
+    /// Every preset of both directions sits inside every slider: a value
+    /// outside is clamped by the slider the moment it is shown, which
+    /// changes the preset and marks it Custom.
+    #[test]
+    fn every_preset_fits_every_slider() {
+        for d in [Direction::Feminine, Direction::Masculine] {
+            for n in crate::params::presets(d) {
+                let q = crate::params::preset_for(d, n).unwrap();
+                let fits = |r: std::ops::RangeInclusive<f32>, v: f32, what: &str| {
+                    assert!(r.contains(&v), "{d:?} {n}: {what} {v} not in {r:?}")
+                };
+                fits(pitch_range(d, PitchMode::Target), q.target_hz, "pitch");
+                fits(
+                    pitch_range(d, PitchMode::Semitones),
+                    q.semitones,
+                    "semitones",
+                );
+                fits(formant_range(d), q.formant, "formants");
+                fits(low_formant_range(d), q.low_boost, "low formants");
+                fits(MELODY, q.intonation, "melody");
+                fits(BREATH, q.breath, "breath");
+                fits(BRIGHTNESS, q.brightness_db, "brightness");
+                fits(CHEST, q.body_db, "chest");
+                fits(DEESS, q.deess, "de-ess");
+            }
+        }
+    }
+
+    /// A model file appearing loads the neural voice only where it can run.
+    #[test]
+    fn appearing_model_loads_only_in_feminine() {
+        let mut p = Params {
+            neural: true,
+            ..Params::default()
+        };
+        assert!(reload_on_model(true, &p));
+        assert!(!reload_on_model(false, &p));
+        p.switch_direction(Direction::Masculine);
+        assert!(!reload_on_model(true, &p));
     }
 
     #[test]
